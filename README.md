@@ -130,11 +130,11 @@ A static scene sends only a 2-second keep-alive. **Power saver** (off by default
 
 ```mermaid
 flowchart LR
-  STUDIO["OpenChroma.exe<br/>studio window"] -->|settings file| ENGINE
-  AGENT["openchroma-agent<br/>tray, shortcuts, automation"] -->|key presses, profile switches| ENGINE
-  ENGINE["openchroma-engine<br/>one thread per device, up to 60 Hz"] --> HID["Razer · ASUS Aura · Logitech · LampArray<br/>USB / Bluetooth HID"]
-  ENGINE --> SMB["RGB memory<br/>SMBus via PawnIO"]
-  ENGINE -.->|only while needed| HELP["screen + music helpers<br/>own process, replaced if they hang"]
+  STUDIO["Studio window"] -->|settings| ENGINE
+  AGENT["Tray agent<br/>shortcuts, automation"] -->|keys, profiles| ENGINE
+  ENGINE["Engine<br/>one thread per device"] --> HID["Razer, ASUS, Logitech,<br/>LampArray over HID"]
+  ENGINE --> SMB["RGB memory<br/>over SMBus"]
+  ENGINE -.->|only while needed| HELP["Screen and<br/>music helpers"]
 ```
 
 Unplugging, plugging in, sleep and resume are handled by the engine. Effects are stacks of declarative layers rendered per LED; the file format is in [docs/effect-format.md](docs/effect-format.md) and the design decisions are in [docs/DECISIONS.md](docs/DECISIONS.md).
