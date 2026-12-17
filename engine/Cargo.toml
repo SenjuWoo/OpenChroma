@@ -1,0 +1,45 @@
+[package]
+name = "chroma-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "openchroma-engine"
+path = "src/main.rs"
+
+[features]
+default = []
+# Windows Dynamic Lighting backend. Needs package identity for background control,
+# so it stays out of the default build (docs/DECISIONS.md ADR-001).
+lamparray = ["windows/Foundation", "windows/Foundation_Collections", "windows/Devices_Enumeration", "windows/Devices_Lights", "windows/UI", "windows/Win32_System_Com"]
+
+[dependencies]
+chroma-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hidapi = { version = "=2.6.6", default-features = false, features = ["windows-native"] }
+windows = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Gdi",
+  "Win32_Devices_DeviceAndDriverInstallation",
+  "Win32_Devices_HumanInterfaceDevice",
+  "Win32_Media_Audio",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Variant",
+  "Win32_System_Console",
+  "Win32_System_Threading",
+  "Win32_System_JobObjects",
+  "Win32_System_ProcessStatus",
+  "Win32_System_Power",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_LibraryLoader",
+  "Win32_UI_HiDpi",
+  "Win32_UI_WindowsAndMessaging",
+] }

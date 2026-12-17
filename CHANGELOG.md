@@ -1,0 +1,78 @@
+# Changelog
+
+## 0.3.0 - 2026-12-16
+
+### Added
+- Tray icon (`openchroma-agent.exe`, normal user, about 2 MB private memory). Closing the studio keeps the lights running. The tray menu opens the studio, switches profiles, pauses automation, starts the engine and quits everything.
+- Automation:
+  - dim or turn off the lights when the display sleeps, the PC locks, or after an idle time;
+  - per-app looks while a given program is in front;
+  - recorded global shortcuts.
+- New effects:
+  - Starlight;
+  - Ripple, with rings from each key press;
+  - Reactive keys, where pressed keys glow and fade;
+  - Music, which follows what the PC plays (WASAPI loopback in its own helper process).
+- Ripple and reactive can take a new colour on every press.
+- Layer editor: up to 8 layers, each with a source (solid, gradient, wave, spectrum, aurora, starlight, ripple, key glow, music, screen) and a blend mode.
+- Effect library: save and load effects, export and import `.ocfx.json` files, and copy or paste share codes.
+- Community library, opt-in and off by default. You can browse an index over HTTPS, download effects (size and SHA-256 are checked before saving) and submit through your browser. Shared effects are CC0.
+- Fans and strips on ARGB headers. You add fans and strips in chain order, from presets or with any LED count. Fans show as rings on the desk. A header that was never set up now drives 60 LEDs, so connected fans light without any setup.
+- A generic HID LampArray driver, so any device built for Windows Dynamic Lighting works.
+- Experimental devices, off by default: 45 Razer extended-matrix models, 4 ASUS Aura USB mainboards and 6 Logitech HID++ 0x8070 devices. All of them use volatile commands only.
+- Power saver: animation at 30 Hz, memory lighting at 15 Hz.
+- Settings sections: General, Automation, Shortcuts, Devices, Community and Help. Help has copy diagnostics (no paths) and restore defaults, which keeps a backup.
+- A first-run welcome card.
+- The studio desk shows live key presses. Gallery previews of key effects use simulated typing.
+
+### Changed
+- Memory lighting holds very small colour steps for up to 200 ms per block. On slow effects this roughly halves SMBus time with no visible change.
+- Settings schema 3. The schema 2 file is kept next to it as `settings.v2.json`.
+- The build gate now checks that the engine and the agent contain no network code and load no network libraries.
+
+## 0.2.0 - 2026-12-16
+
+### Added
+- RGB memory lighting for ENE DRAM controllers (ASUS Aura DRAM firmware) over SMBus through the PawnIO driver, per LED. Volatile direct mode only. SPD, PMIC and sensor addresses are refused by the bus layer.
+- Memory colour shaping: the brightest channel keeps its level and the others are deepened, so mixed colours no longer wash out to white on memory.
+- Long block writes after a read-back check, plus change detection, keep memory lighting to about 1 % CPU at 25 Hz.
+- Start with Windows now registers an "OpenChroma Engine" scheduled task that runs the engine with administrator rights (one UAC prompt). This is needed for memory lighting. The studio starts the engine through it.
+- Conflict panel: **Turn off permanently** for vendor lighting services, with **Restore** back to the recorded start type.
+- The engine reports the memory bus in `--probe` and in its log, and shows a status warning when memory lighting is off for lack of admin rights.
+
+### Changed
+- Shared-memory, event and mutex objects carry an explicit security descriptor, so an elevated engine and a normal studio can talk to each other.
+
+### Not supported
+- GPU lighting (the test machine's NVIDIA card): no known controller was found on its I2C buses, and nothing is written there.
+
+## 0.1.0 - 2026-12-16
+
+First release.
+
+### Added
+- Headless engine (`openchroma-engine.exe`). Each device runs on its own thread with a shared effect clock, and animated effects go up to 60 Hz. Static scenes only send a 2 s keep-alive.
+- Direct USB HID drivers for:
+  - ASUS ROG Strix Scope II NX: per key.
+  - ASUS Aura USB motherboard controller: onboard LEDs plus 3 ARGB headers, strip length set by the user.
+  - Razer Basilisk V3: per zone.
+  - Logitech G560: 4 zones, HID++ 2.0.
+  - All commands are volatile; nothing is written to device flash.
+- Effects: Solid, Breathing, Wave, Spectrum, Aurora, Screen ambience and Off, with primary and accent colours, brightness and speed.
+- Screen ambience runs in a separate capture helper process (DXGI Desktop Duplication). The helper has a heartbeat watchdog: a killed helper is replaced in about 1 s and a frozen one in about 5 s. A recovery state machine (unit-tested) handles display resets, the lock screen and resolution changes without a restart. The kill and freeze cases were also checked live.
+- Hot-plug and sleep/resume handling: devices come back by themselves. Busy devices retry with backoff.
+- Studio (`OpenChroma.exe`), with:
+  - a live desk canvas: drag, resize and rotate devices, with snapping guides;
+  - an effect gallery with live previews;
+  - per-device brightness, colour override and enable switch;
+  - ARGB strip lengths and per-device screen areas;
+  - profiles;
+  - a conflict finder that closes vendor lighting apps for this session only, when you click;
+  - Start with Windows (engine only);
+  - troubleshooting actions (rescan, re-initialise, stop engine).
+- Shared-memory IPC between studio and engine. Closing the studio frees all UI memory while the lights keep running.
+- `scripts/verify.ps1` (fmt, clippy, tests, release build) and `scripts/measure.ps1` (CPU and RAM).
+
+### Measured
+- Engine: about 10 MB working set, 2 MB private memory. CPU (share of the whole machine): 0.06 % on Wave, 0.03 % on Screen ambience at 60 fps.
+- Capture helper: 0.01 % CPU, 38 MB (mostly graphics driver memory). It runs only while Screen ambience is on.

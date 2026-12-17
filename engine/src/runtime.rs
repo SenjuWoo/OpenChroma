@@ -1,0 +1,1000 @@
+//! Engine runtime: one worker thread per device, a control loop for IPC, hot-plug,
+//! resume and capture, and status publishing (docs/DECISIONS.md ADR-004/007/008).
+
+use crate::{
+    audio, capture,
+    devices::{self, Candidate, Fault, IoMode},
+    inputs::Inputs,
+    sys,
+};
+use chroma_core::{
+    Audio, Config, Control, DeviceInfo, DeviceSettings, DeviceState, DeviceStatus, Effect, Frame,
+    Inventory, KeyEvent, NeedsMsg, Override, Program, Rgb, Scene, Smoother, Status,
+    bus::{Event, Instance},
+    ipc,
+};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Condvar, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+/// Frames are re-sent at least this often so lighting self-heals after another program
+/// or the firmware overwrote it.
+const KEEPALIVE: Duration = Duration::from_secs(2);
+const FRAME: Duration = Duration::from_micros(16_667);
+const RESCAN_DEBOUNCE: Duration = Duration::from_millis(500);
+
+pub struct Options {
+    pub mode: IoMode,
+    /// Forces an effect regardless of settings (bring-up and benchmarks).
+    pub effect: Option<Effect>,
+}
+
+/// State shared between the control loop and device workers.
+struct Shared {
+    start: Instant,
+    scene: RwLock<Arc<Scene>>,
+    /// The scene's effect resolved once per change; workers only sample it.
+    program: RwLock<Arc<Program>>,
+    /// Key presses (canvas positions) and music levels, swapped in by the control thread.
+    inputs: RwLock<Arc<FrameInputs>>,
+    enabled: AtomicBool,
+    generation: Mutex<u64>,
+    changed: Condvar,
+    /// Latest fresh screen grid; empty when capture is off or stale.
+    grid: RwLock<Vec<Rgb>>,
+    /// Bumped on resume/recover: workers re-run `init`.
+    reinit: AtomicU64,
+    stop: AtomicBool,
+    /// Power saver: workers lower their frame rate (owner option for slower PCs).
+    saver: AtomicBool,
+    /// The system is going to sleep: workers show black until resume (ADR-025).
+    suspended: AtomicBool,
+}
+
+/// Shortest time between frames for a device: its own limit, 60 Hz, or the power saver
+/// rate (memory at half of it, since its bus time is the costly part).
+fn frame_interval(own: Duration, kind: chroma_core::Kind, saver: bool) -> Duration {
+    let floor = if !saver {
+        FRAME
+    } else if kind == chroma_core::Kind::Memory {
+        Duration::from_millis(chroma_core::SAVER_FRAME_MS * 2)
+    } else {
+        Duration::from_millis(chroma_core::SAVER_FRAME_MS)
+    };
+    own.max(floor)
+}
+
+/// Per-frame inputs other than the clock and the screen grid.
+#[derive(Default)]
+struct FrameInputs {
+    keys: Vec<KeyEvent>,
+    audio: Audio,
+}
+
+impl Shared {
+    fn notify(&self) {
+        *self.generation.lock().unwrap() += 1;
+        self.changed.notify_all();
+    }
+
+    fn generation(&self) -> u64 {
+        *self.generation.lock().unwrap()
+    }
+
+    /// Sleeps until the scene changes or `timeout` passes.
+    fn wait_change(&self, seen: u64, timeout: Duration) {
+        let guard = self.generation.lock().unwrap();
+        let _ = self
+            .changed
+            .wait_timeout_while(guard, timeout, |g| *g == seen && !self.stop.load(Relaxed));
+    }
+}
+
+struct Report {
+    status: DeviceStatus,
+    info: Option<DeviceInfo>,
+    info_seq: u64,
+}
+
+struct Worker {
+    stop: Arc<AtomicBool>,
+    report: Arc<Mutex<Report>>,
+    handle: JoinHandle<Option<Fault>>,
+    started: Instant,
+    /// Backoff and layout carried over from the retry that started this worker.
+    previous_backoff: Option<Duration>,
+    previous_info: Option<DeviceInfo>,
+}
+
+/// A worker that ran this long without faulting starts its next backoff from scratch.
+const HEALTHY_RUN: Duration = Duration::from_secs(60);
+
+/// Reopen bookkeeping for a device that is not currently running.
+struct Retry {
+    due: Instant,
+    backoff: Duration,
+    parked: bool,
+    status: DeviceStatus,
+    /// Last known layout, kept so the device stays on the studio canvas while it
+    /// recovers.
+    info: Option<DeviceInfo>,
+}
+
+fn run_worker(
+    candidate: Candidate,
+    mode: IoMode,
+    shared: Arc<Shared>,
+    stop: Arc<AtomicBool>,
+    report: Arc<Mutex<Report>>,
+) -> Option<Fault> {
+    let key = candidate.key.clone();
+    let mut device = match candidate.open(mode) {
+        Ok(device) => device,
+        Err(fault) => return Some(fault),
+    };
+    drop(candidate);
+    let mut settings = shared.scene.read().unwrap().device_settings(&key);
+    device.configure(&settings);
+    let mut info = device.info();
+    let set_info = |info: &DeviceInfo| {
+        let mut r = report.lock().unwrap();
+        r.info = Some(info.clone());
+        r.info_seq += 1;
+    };
+    set_info(&info);
+    if let Err(fault) = device.init() {
+        return Some(fault);
+    }
+    let mut reinit_seen = shared.reinit.load(Relaxed);
+    let mut frame: Vec<Rgb> = Vec::with_capacity(info.led_count());
+    let mut sent: Vec<Rgb> = Vec::new();
+    let mut smoother = Smoother::default();
+    let mut last_write: Option<Instant> = None;
+    let mut last_tick = Instant::now();
+    let (mut frames, mut window_frames, mut window) = (0u64, 0u32, Instant::now());
+
+    loop {
+        if stop.load(Relaxed) || shared.stop.load(Relaxed) {
+            device.release();
+            return None;
+        }
+        let tick = Instant::now();
+        let generation = shared.generation();
+        let scene = shared.scene.read().unwrap().clone();
+        let program = shared.program.read().unwrap().clone();
+        let extra = shared.inputs.read().unwrap().clone();
+        let current = scene.devices.get(&key);
+        if current.unwrap_or(&DeviceSettings::default()) != &settings {
+            settings = current.cloned().unwrap_or_default();
+            if device.configure(&settings) {
+                info = device.info();
+                set_info(&info);
+                smoother.reset();
+                sent.clear();
+            }
+        }
+        let reinit = shared.reinit.load(Relaxed);
+        if reinit != reinit_seen {
+            reinit_seen = reinit;
+            if let Err(fault) = device.init() {
+                return Some(fault);
+            }
+            sent.clear();
+        }
+
+        let enabled = shared.enabled.load(Relaxed) && !shared.suspended.load(Relaxed);
+        let grid = shared.grid.read().unwrap();
+        let input = Frame {
+            grid: &grid,
+            keys: &extra.keys,
+            audio: extra.audio,
+            ..Frame::at(chroma_core::clock_secs(), chroma_core::now_ms())
+        };
+        let animated = enabled && settings.enabled && program.animated(&input);
+        if enabled {
+            scene.render(&info, &program, &input, &mut frame);
+        } else {
+            frame.clear();
+            frame.resize(info.led_count(), [0; 3]);
+        }
+        drop(grid);
+        if enabled && program.needs().screen {
+            let dt = tick.duration_since(last_tick).as_secs_f32() * 1000.0;
+            smoother.apply(&mut frame, dt, scene.smoothing_ms);
+        }
+        last_tick = tick;
+
+        let due = last_write.is_none_or(|t| t.elapsed() >= KEEPALIVE);
+        if frame != sent || due {
+            if let Err(fault) = device.write(&frame) {
+                return Some(fault);
+            }
+            sent.clone_from(&frame);
+            last_write = Some(Instant::now());
+            frames += 1;
+            window_frames += 1;
+        }
+        if window.elapsed() >= Duration::from_secs(1) || frames == 1 {
+            let mut r = report.lock().unwrap();
+            r.status.frames = frames;
+            r.status.hz = window_frames as f32 / window.elapsed().as_secs_f32().max(0.001);
+            r.status.state = if !settings.enabled {
+                DeviceState::Disabled
+            } else {
+                DeviceState::Active
+            };
+            r.status.error.clear();
+            window_frames = 0;
+            window = Instant::now();
+        }
+
+        if animated {
+            let interval =
+                frame_interval(device.min_interval(), info.kind, shared.saver.load(Relaxed));
+            let next = tick + interval;
+            let now = Instant::now();
+            if next > now {
+                thread::sleep(next - now);
+            }
+        } else {
+            let until_keepalive =
+                KEEPALIVE.saturating_sub(last_write.map_or(KEEPALIVE, |t| t.elapsed()));
+            shared.wait_change(generation, until_keepalive.max(Duration::from_millis(5)));
+        }
+    }
+}
+
+fn fault_state(fault: &Fault) -> DeviceState {
+    match fault {
+        Fault::Gone => DeviceState::Gone,
+        Fault::Busy => DeviceState::Busy,
+        Fault::Rejected(_) => DeviceState::Rejected,
+        Fault::Timeout | Fault::Io(_) => DeviceState::Error,
+    }
+}
+
+fn next_backoff(fault: &Fault, previous: Option<Duration>) -> Duration {
+    let (start, cap) = match fault {
+        Fault::Busy => (Duration::from_secs(2), Duration::from_secs(30)),
+        Fault::Gone => (Duration::from_secs(2), Duration::from_secs(10)),
+        _ => (Duration::from_millis(250), Duration::from_secs(8)),
+    };
+    previous.map_or(start, |p| (p * 2).clamp(start, cap))
+}
+
+pub struct Engine {
+    opts: Options,
+    shared: Arc<Shared>,
+    workers: BTreeMap<String, Worker>,
+    retries: BTreeMap<String, Retry>,
+    names: BTreeMap<String, String>,
+    log: sys::Log,
+    warnings: Vec<String>,
+    inventory: Inventory,
+    inventory_dirty: bool,
+    control_revision: u64,
+    /// The user's scene and switch from the last `Control` (or settings at start).
+    user: (Scene, bool),
+    /// Automation from the agent, composed over `user` (ADR-016).
+    overlay: Override,
+    experimental: bool,
+}
+
+pub fn run(opts: Options) -> i32 {
+    let _instance = match Instance::acquire(ipc::ROLE_ENGINE) {
+        Ok(instance) => instance,
+        Err(_) => return 0,
+    };
+    let log = sys::Log::new();
+    log.write(&format!(
+        "engine {} starting (mode {:?})",
+        env!("CARGO_PKG_VERSION"),
+        opts.mode
+    ));
+    match Engine::new(opts, log) {
+        Ok(mut engine) => engine.run(),
+        Err(error) => {
+            sys::Log::new().write(&format!("startup failed: {error}"));
+            1
+        }
+    }
+}
+
+impl Engine {
+    fn new(opts: Options, log: sys::Log) -> std::io::Result<Self> {
+        let mut warnings = Vec::new();
+        match (opts.mode == IoMode::Hardware)
+            .then(devices::memory_bus)
+            .unwrap_or(Err(None))
+        {
+            Ok(bus) => log.write(&format!("memory lighting bus: {bus}")),
+            Err(Some(why)) => warnings.push(why),
+            Err(None) => {}
+        }
+        let cfg = chroma_core::load().unwrap_or_else(|error| {
+            warnings.push(format!(
+                "Settings could not be read ({error}); using defaults"
+            ));
+            Config::default()
+        });
+        let mut scene = cfg.scene.clone();
+        if let Some(effect) = opts.effect {
+            scene.effect = effect;
+        }
+        let shared = Arc::new(Shared {
+            start: Instant::now(),
+            program: RwLock::new(Arc::new(scene.program())),
+            inputs: RwLock::new(Arc::new(FrameInputs::default())),
+            scene: RwLock::new(Arc::new(scene)),
+            enabled: AtomicBool::new(cfg.enabled),
+            generation: Mutex::new(0),
+            changed: Condvar::new(),
+            grid: RwLock::new(Vec::new()),
+            reinit: AtomicU64::new(0),
+            saver: AtomicBool::new(cfg.power_saver),
+            suspended: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+        });
+        Ok(Self {
+            opts,
+            shared,
+            workers: BTreeMap::new(),
+            retries: BTreeMap::new(),
+            names: BTreeMap::new(),
+            log,
+            warnings,
+            inventory: Inventory::default(),
+            inventory_dirty: true,
+            control_revision: cfg.revision,
+            user: (cfg.scene, cfg.enabled),
+            overlay: Override::default(),
+            experimental: cfg.experimental_devices,
+        })
+    }
+
+    /// Publishes the user's scene with any override composed over it.
+    fn apply_effective(&mut self) {
+        let (mut scene, enabled) = self.overlay.compose(&self.user.0, self.user.1);
+        if let Some(effect) = self.opts.effect {
+            scene.effect = effect;
+        }
+        *self.shared.program.write().unwrap() = Arc::new(scene.program());
+        *self.shared.scene.write().unwrap() = Arc::new(scene);
+        self.shared.enabled.store(enabled, Relaxed);
+        self.shared.notify();
+    }
+
+    fn set_inputs(&self, keys: Option<Vec<KeyEvent>>, audio: Option<Audio>) {
+        let mut slot = self.shared.inputs.write().unwrap();
+        let current = &**slot;
+        let next = FrameInputs {
+            keys: keys.unwrap_or_else(|| current.keys.clone()),
+            audio: audio.unwrap_or(current.audio),
+        };
+        *slot = Arc::new(next);
+    }
+
+    fn warn(&mut self, message: String) {
+        self.log.write(&message);
+        self.warnings.push(message);
+        if self.warnings.len() > 8 {
+            self.warnings.remove(0);
+        }
+    }
+
+    fn apply_control(&mut self, control: Control) {
+        if control.revision < self.control_revision || control.scene.validate().is_err() {
+            return;
+        }
+        self.control_revision = control.revision;
+        self.shared.saver.store(control.power_saver, Relaxed);
+        if control.experimental != self.experimental {
+            self.experimental = control.experimental;
+            let _ = ipc::signal(ipc::EVENT_RESCAN);
+        }
+        self.user = (control.scene, control.enabled);
+        self.apply_effective();
+    }
+
+    fn run(&mut self) -> i32 {
+        let events = (|| -> std::io::Result<_> {
+            Ok([
+                Event::open(ipc::EVENT_WAKE)?,
+                Event::open(ipc::EVENT_STOP)?,
+                Event::open(ipc::EVENT_RESCAN)?,
+                Event::open(ipc::EVENT_RECOVER)?,
+            ])
+        })();
+        let channels = (|| -> std::io::Result<_> {
+            Ok((
+                ipc::channel(ipc::STATUS)?,
+                ipc::channel(ipc::INVENTORY)?,
+                ipc::channel(ipc::CONTROL)?,
+            ))
+        })();
+        let (Ok(events), Ok((mut status_ch, mut inventory_ch, mut control_ch)), Ok(mut inputs)) =
+            (events, channels, Inputs::open())
+        else {
+            self.log.write("cannot create IPC objects");
+            return 1;
+        };
+        let mut scratch = Vec::with_capacity(16 * 1024);
+
+        // A studio that started first may hold a newer live scene than settings.json.
+        if let Some(control) = ipc::peek_json::<Control>(&control_ch, &mut scratch) {
+            self.apply_control(control);
+        }
+        let _ = control_ch.read_new(&mut scratch);
+
+        let resume = Arc::clone(&self.shared);
+        let suspend = Arc::clone(&self.shared);
+        let (_notifications, notify_warnings) = sys::subscribe(
+            Box::new(|| {
+                let _ = ipc::signal(ipc::EVENT_RESCAN);
+            }),
+            Box::new(move || {
+                resume.suspended.store(false, Relaxed);
+                let _ = ipc::signal(ipc::EVENT_RECOVER);
+            }),
+            Box::new(move || {
+                // Black before sleep; the system allows a moment for this callback.
+                suspend.suspended.store(true, Relaxed);
+                suspend.notify();
+                thread::sleep(Duration::from_millis(250));
+            }),
+        );
+        for warning in notify_warnings {
+            self.warn(warning);
+        }
+
+        let mut supervisor = capture::Supervisor::new();
+        let mut music = audio::Supervisor::new();
+        let mut was_silent = true;
+        let mut meter = sys::Meter::new();
+        let mut displays = capture::displays();
+        let mut displays_at = Instant::now();
+        let mut agent_checked = Instant::now();
+        let mut rescan_at = Some(Instant::now());
+        let mut last_status = Instant::now() - Duration::from_secs(1);
+        let mut last_meter = Instant::now();
+        let mut studio_checked = Instant::now() - Duration::from_secs(1);
+        let mut studio_open = false;
+        let mut grid_live = false;
+        let [wake, stop, rescan, recover] = &events;
+
+        loop {
+            let enabled = self.shared.enabled.load(Relaxed);
+            let needs = self.shared.program.read().unwrap().needs();
+            let screen = enabled && needs.screen;
+            let listening = enabled && needs.audio;
+            let mut timeout = Duration::from_millis(if screen || listening {
+                16
+            } else if studio_open {
+                100
+            } else {
+                1000
+            });
+            let pending = self
+                .retries
+                .values()
+                .filter(|r| !r.parked)
+                .map(|r| r.due)
+                .chain(rescan_at)
+                .min();
+            if let Some(due) = pending {
+                timeout = timeout.min(due.saturating_duration_since(Instant::now()));
+            }
+
+            let waits = [
+                wake,
+                stop,
+                rescan,
+                recover,
+                &inputs.input_event,
+                &inputs.override_event,
+            ];
+            match Event::wait_any(&waits, timeout.as_millis() as u32) {
+                // Control and inputs are polled below on every pass, so a read that lost
+                // the lock race is picked up on the next one.
+                Some(0) => {}
+                Some(1) => break,
+                Some(2) => {
+                    let due = Instant::now() + RESCAN_DEBOUNCE;
+                    rescan_at = Some(rescan_at.map_or(due, |r| r.min(due)));
+                    for retry in self.retries.values_mut() {
+                        retry.parked = false;
+                        retry.due = retry.due.min(due);
+                    }
+                }
+                Some(3) => {
+                    self.log.write("recover requested (resume or user)");
+                    self.shared.reinit.fetch_add(1, Relaxed);
+                    self.shared.notify();
+                    for retry in self.retries.values_mut() {
+                        retry.parked = false;
+                        retry.due = Instant::now();
+                    }
+                    rescan_at = Some(Instant::now());
+                    supervisor.restart();
+                    music.restart();
+                }
+                _ => {}
+            }
+
+            // The studio and (with no studio open) the agent both send Control.
+            if let Some(control) = ipc::recv_json::<Control>(&mut control_ch, &mut scratch) {
+                self.apply_control(control);
+            }
+            if let Some(overlay) = inputs.override_changed()
+                && overlay != self.overlay
+            {
+                if overlay.reason != self.overlay.reason {
+                    self.log.write(&format!(
+                        "automation: {}",
+                        if overlay.is_active() {
+                            "override on"
+                        } else {
+                            "cleared"
+                        }
+                    ));
+                }
+                self.overlay = overlay;
+                self.apply_effective();
+            }
+            // An override belongs to the tray agent: if it died, drop the override so
+            // the lights never stay dimmed or off with nobody left to clear them.
+            if self.overlay.is_active() && agent_checked.elapsed() >= Duration::from_secs(2) {
+                agent_checked = Instant::now();
+                if !ipc::agent_running() {
+                    self.log.write("automation: cleared (tray agent gone)");
+                    self.overlay = chroma_core::Override::default();
+                    self.apply_effective();
+                }
+            }
+            if let Some(keys) = inputs.keys(&self.inventory.devices, &self.user.0) {
+                self.set_inputs(Some(keys), None);
+                self.shared.notify();
+            }
+            self.reap();
+            let retry_due = self
+                .retries
+                .values()
+                .any(|r| !r.parked && r.due <= Instant::now());
+            if rescan_at.is_some_and(|r| r <= Instant::now()) || retry_due {
+                rescan_at = None;
+                if !self.rescan() {
+                    rescan_at = Some(Instant::now() + Duration::from_secs(2));
+                }
+            }
+
+            // Screen capture lives in a helper process only while it is needed.
+            let any_active = self
+                .workers
+                .values()
+                .any(|w| w.report.lock().unwrap().status.state == DeviceState::Active);
+            let scene = self.shared.scene.read().unwrap().clone();
+            let screen = self.shared.program.read().unwrap().needs().screen;
+            let wanted = (self.shared.enabled.load(Relaxed) && screen && any_active)
+                .then_some(scene.display);
+            supervisor.want(wanted);
+            music.want(listening && any_active);
+            let levels = music.poll();
+            let silent = levels.is_none_or(|a| a.level <= 0.0 && a.beat_ms == 0);
+            if levels.is_some() || !was_silent {
+                self.set_inputs(None, Some(levels.unwrap_or_default()));
+                if was_silent && !silent {
+                    self.shared.notify();
+                }
+            }
+            was_silent = silent;
+            inputs.publish_needs(NeedsMsg {
+                keys: enabled && needs.keys,
+                audio: listening,
+            });
+            match supervisor.poll() {
+                Some(cells) => {
+                    let mut grid = self.shared.grid.write().unwrap();
+                    grid.clear();
+                    grid.extend_from_slice(cells);
+                    grid_live = true;
+                }
+                None if grid_live => {
+                    self.shared.grid.write().unwrap().clear();
+                    grid_live = false;
+                }
+                None => {}
+            }
+
+            if self.inventory_dirty {
+                self.collect_inventory();
+                if ipc::send_json(&mut inventory_ch, &self.inventory, &mut scratch).is_ok() {
+                    self.inventory_dirty = false;
+                }
+            }
+
+            if studio_checked.elapsed() >= Duration::from_millis(250) {
+                studio_open = ipc::studio_open();
+                studio_checked = Instant::now();
+            }
+            if studio_open && last_status.elapsed() >= Duration::from_millis(100) {
+                if last_meter.elapsed() >= Duration::from_secs(1) {
+                    meter.sample();
+                    last_meter = Instant::now();
+                }
+                if displays_at.elapsed() >= Duration::from_secs(5) {
+                    displays = capture::displays();
+                    displays_at = Instant::now();
+                }
+                let mut status = self.status(&supervisor, &meter, &displays, screen);
+                status.override_reason = if self.overlay.is_active() {
+                    self.overlay.reason.clone()
+                } else {
+                    String::new()
+                };
+                status.needs = NeedsMsg {
+                    keys: needs.keys,
+                    audio: needs.audio,
+                };
+                status.audio = music.status();
+                if ipc::send_json(&mut status_ch, &status, &mut scratch).is_err() {
+                    self.log.write("status message exceeded its channel");
+                }
+                last_status = Instant::now();
+            }
+        }
+
+        self.log.write("stop requested");
+        music.shutdown();
+        self.shutdown();
+        0
+    }
+
+    /// Collects finished workers and schedules their reopen.
+    fn reap(&mut self) {
+        let finished: Vec<String> = self
+            .workers
+            .iter()
+            .filter(|(_, w)| w.handle.is_finished())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in finished {
+            let worker = self.workers.remove(&key).unwrap();
+            let fault = worker
+                .handle
+                .join()
+                .unwrap_or_else(|_| Some(Fault::Io("worker panicked".into())));
+            let (mut status, info) = {
+                let report = worker.report.lock().unwrap();
+                (report.status.clone(), report.info.clone())
+            };
+            self.inventory_dirty = true;
+            let Some(fault) = fault else { continue };
+            status.state = fault_state(&fault);
+            status.error = fault.to_string();
+            status.hz = 0.0;
+            let previous = worker
+                .previous_backoff
+                .filter(|_| worker.started.elapsed() < HEALTHY_RUN);
+            let previous_info = worker.previous_info;
+            let backoff = next_backoff(&fault, previous);
+            self.log
+                .write(&format!("{key}: {fault}; retry in {backoff:?}"));
+            self.retries.insert(
+                key,
+                Retry {
+                    due: Instant::now() + backoff,
+                    backoff,
+                    parked: matches!(fault, Fault::Rejected(_)),
+                    status,
+                    info: info.or(previous_info),
+                },
+            );
+        }
+    }
+
+    /// Returns false when enumeration failed; the caller schedules another attempt.
+    fn rescan(&mut self) -> bool {
+        let options = devices::ScanOptions {
+            experimental: self.experimental,
+        };
+        let candidates = match devices::scan(self.opts.mode, options) {
+            Ok(candidates) => candidates,
+            Err(error) => {
+                self.warn(format!("Device scan failed: {error}"));
+                // Try again later rather than on every pass.
+                let later = Instant::now() + Duration::from_secs(2);
+                for retry in self.retries.values_mut() {
+                    retry.due = retry.due.max(later);
+                }
+                return false;
+            }
+        };
+        let present: Vec<String> = candidates.iter().map(|c| c.key.clone()).collect();
+        // Experimental switched off: stop and release those devices (ADR-024).
+        if !self.experimental {
+            for worker in self.workers.values() {
+                if worker
+                    .report
+                    .lock()
+                    .unwrap()
+                    .info
+                    .as_ref()
+                    .is_some_and(|i| i.experimental)
+                {
+                    worker.stop.store(true, Relaxed);
+                }
+            }
+            self.shared.notify();
+        }
+        let before = self.retries.len();
+        self.retries.retain(|key, _| present.contains(key));
+        self.names
+            .retain(|key, _| present.contains(key) || self.workers.contains_key(key));
+        if self.retries.len() != before {
+            self.inventory_dirty = true;
+        }
+        for candidate in candidates {
+            let key = candidate.key.clone();
+            self.names.insert(key.clone(), candidate.name.clone());
+            if self.workers.contains_key(&key) {
+                continue;
+            }
+            if self
+                .retries
+                .get(&key)
+                .is_some_and(|r| r.parked || r.due > Instant::now())
+            {
+                continue;
+            }
+            self.spawn(candidate);
+        }
+        true
+    }
+
+    fn spawn(&mut self, candidate: Candidate) {
+        let key = candidate.key.clone();
+        let status = DeviceStatus {
+            key: key.clone(),
+            name: candidate.name.clone(),
+            ..Default::default()
+        };
+        let report = Arc::new(Mutex::new(Report {
+            status,
+            info: None,
+            info_seq: 0,
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (shared, mode) = (self.shared.clone(), self.opts.mode);
+        let (worker_report, worker_stop) = (report.clone(), stop.clone());
+        // The device leaves the retry list while its worker runs; a later fault puts it
+        // back with the carried-over backoff.
+        let retry = self.retries.remove(&key);
+        let spawned = thread::Builder::new()
+            .name(format!("device {key}"))
+            .stack_size(256 * 1024)
+            .spawn(move || run_worker(candidate, mode, shared, worker_stop, worker_report));
+        match spawned {
+            Ok(handle) => {
+                self.workers.insert(
+                    key,
+                    Worker {
+                        stop,
+                        report,
+                        handle,
+                        started: Instant::now(),
+                        previous_backoff: retry.as_ref().map(|r| r.backoff),
+                        previous_info: retry.and_then(|r| r.info),
+                    },
+                );
+                self.inventory_dirty = true;
+            }
+            Err(error) => {
+                self.warn(format!("Cannot start a worker for {key}: {error}"));
+                if let Some(mut retry) = retry {
+                    retry.backoff = (retry.backoff * 2).min(Duration::from_secs(30));
+                    retry.due = Instant::now() + retry.backoff;
+                    self.retries.insert(key, retry);
+                }
+            }
+        }
+    }
+
+    fn collect_inventory(&mut self) {
+        let mut devices: Vec<DeviceInfo> = self
+            .workers
+            .values()
+            // A restarting worker has no layout until its probe finishes; keep showing
+            // the last one so the device does not blink off the canvas.
+            .filter_map(|w| {
+                w.report
+                    .lock()
+                    .unwrap()
+                    .info
+                    .clone()
+                    .or_else(|| w.previous_info.clone())
+            })
+            .chain(self.retries.values().filter_map(|r| r.info.clone()))
+            .collect();
+        devices.sort_by(|a, b| a.key.cmp(&b.key));
+        if devices != self.inventory.devices {
+            self.inventory.devices = devices;
+            self.inventory.revision = chroma_core::now_ms().max(self.inventory.revision + 1);
+        }
+    }
+
+    fn status(
+        &mut self,
+        supervisor: &capture::Supervisor,
+        meter: &sys::Meter,
+        displays: &[String],
+        screen: bool,
+    ) -> Status {
+        let mut devices: Vec<DeviceStatus> = Vec::new();
+        let mut info_changed = false;
+        for worker in self.workers.values() {
+            let report = worker.report.lock().unwrap();
+            devices.push(report.status.clone());
+            let shown = self
+                .inventory
+                .devices
+                .iter()
+                .any(|d| Some(d) == report.info.as_ref());
+            info_changed |= report.info.is_some() && !shown;
+        }
+        devices.extend(self.retries.values().map(|r| r.status.clone()));
+        devices.sort_by(|a, b| a.key.cmp(&b.key));
+        if info_changed {
+            self.inventory_dirty = true;
+        }
+        Status {
+            override_reason: String::new(),
+            needs: Default::default(),
+            audio: Default::default(),
+            pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            timestamp_ms: chroma_core::now_ms(),
+            revision: self.control_revision,
+            inventory_revision: self.inventory.revision,
+            enabled: self.shared.enabled.load(Relaxed),
+            devices,
+            capture: supervisor.status(),
+            displays: displays.to_vec(),
+            warnings: self.warnings.clone(),
+            grid: if screen {
+                self.shared.grid.read().unwrap().clone()
+            } else {
+                Vec::new()
+            },
+            cpu: meter.cpu,
+            ram_mb: meter.ram_mb,
+            uptime_secs: self.shared.start.elapsed().as_secs(),
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.shared.stop.store(true, Relaxed);
+        for worker in self.workers.values() {
+            worker.stop.store(true, Relaxed);
+        }
+        self.shared.notify();
+        // Give workers a moment to hand devices back; never block on a stuck driver call.
+        let deadline = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < deadline && self.workers.values().any(|w| !w.handle.is_finished()) {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// `--probe`: lists matched devices and runs each read-only probe.
+pub fn probe(mode: IoMode) -> i32 {
+    if mode == IoMode::Hardware {
+        match devices::memory_bus() {
+            Ok(bus) => println!("memory lighting bus: {bus}"),
+            Err(Some(why)) => println!("{why}"),
+            Err(None) => {}
+        }
+    }
+    // Experimental rows are probed only when the user turned them on (ADR-024).
+    let experimental = chroma_core::storage::load().is_ok_and(|c| c.experimental_devices);
+    match devices::scan(mode, devices::ScanOptions { experimental }) {
+        Err(error) => {
+            println!("scan failed: {error}");
+            1
+        }
+        Ok(candidates) => {
+            println!("{} lighting device(s) found", candidates.len());
+            for candidate in candidates {
+                match candidate.open(mode) {
+                    Ok(device) => {
+                        let info: DeviceInfo = device.info();
+                        println!(
+                            "  {} ({}): {} LEDs, {}",
+                            info.name,
+                            info.key,
+                            info.led_count(),
+                            info.detail
+                        );
+                        for part in &info.parts {
+                            println!(
+                                "      part {} \"{}\": {} LEDs",
+                                part.key,
+                                part.name,
+                                part.points.len()
+                            );
+                        }
+                    }
+                    Err(fault) => println!("  {} ({}): {fault}", candidate.name, candidate.key),
+                }
+            }
+            for (index, display) in capture::displays().iter().enumerate() {
+                println!("display {index}: {display}");
+            }
+            0
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_grows_and_caps_per_fault() {
+        let busy = Fault::Busy;
+        let mut b = next_backoff(&busy, None);
+        assert_eq!(b, Duration::from_secs(2));
+        for _ in 0..10 {
+            b = next_backoff(&busy, Some(b));
+        }
+        assert_eq!(b, Duration::from_secs(30));
+        let io = Fault::Io("x".into());
+        assert_eq!(next_backoff(&io, None), Duration::from_millis(250));
+        assert_eq!(
+            next_backoff(&io, Some(Duration::from_secs(60))),
+            Duration::from_secs(8)
+        );
+    }
+
+    #[test]
+    fn faults_map_to_visible_states() {
+        assert_eq!(fault_state(&Fault::Busy), DeviceState::Busy);
+        assert_eq!(fault_state(&Fault::Gone), DeviceState::Gone);
+        assert_eq!(
+            fault_state(&Fault::Rejected("x".into())),
+            DeviceState::Rejected
+        );
+        assert_eq!(fault_state(&Fault::Timeout), DeviceState::Error);
+    }
+}
+
+#[cfg(test)]
+mod saver_tests {
+    use super::*;
+    use chroma_core::Kind;
+
+    #[test]
+    fn power_saver_lowers_rates_and_never_raises_them() {
+        let own = Duration::from_millis(10);
+        assert_eq!(frame_interval(own, Kind::Keyboard, false), FRAME);
+        assert_eq!(
+            frame_interval(own, Kind::Keyboard, true),
+            Duration::from_millis(33)
+        );
+        assert_eq!(
+            frame_interval(own, Kind::Memory, true),
+            Duration::from_millis(66)
+        );
+        let slow = Duration::from_millis(100);
+        assert_eq!(frame_interval(slow, Kind::Memory, true), slow);
+        assert_eq!(
+            frame_interval(Duration::from_millis(40), Kind::Memory, false),
+            Duration::from_millis(40)
+        );
+    }
+}

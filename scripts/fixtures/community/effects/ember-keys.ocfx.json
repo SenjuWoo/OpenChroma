@@ -1,0 +1,40 @@
+{
+  "format": "openchroma.effect",
+  "version": 1,
+  "id": "ember-keys",
+  "name": "Ember keys",
+  "author": "OpenChroma",
+  "description": "Glowing coals; every key you press sends out a warm ring.",
+  "license": "CC0-1.0",
+  "tags": ["warm", "typing"],
+  "revision": 1,
+  "defaults": { "color": [255, 170, 60], "accent": [120, 20, 0], "speed": 1.0 },
+  "effect": {
+    "layers": [
+      {
+        "source": {
+          "kind": "noise",
+          "stops": [
+            { "at": 0.0, "color": { "rgb": [10, 0, 0] } },
+            { "at": 0.6, "color": "accent" },
+            { "at": 1.0, "color": { "rgb": [200, 60, 0] } }
+          ],
+          "scale": 4.0,
+          "speed": 0.4
+        }
+      },
+      {
+        "source": {
+          "kind": "ripple",
+          "color": "primary",
+          "background": { "rgb": [0, 0, 0] },
+          "width": 0.05,
+          "speed": 0.6,
+          "life": 1.2,
+          "rain": 0.0
+        },
+        "blend": "screen"
+      }
+    ]
+  }
+}

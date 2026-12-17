@@ -1,0 +1,149 @@
+{
+  "schema": 3,
+  "enabled": true,
+  "scene": {
+    "effect": "Custom",
+    "custom": {
+      "layers": [
+        {
+          "source": {
+            "kind": "spectrum",
+            "scale": 1.0,
+            "period": 12.0
+          }
+        },
+        {
+          "source": {
+            "kind": "gradient",
+            "stops": [
+              {
+                "at": 0.0,
+                "color": "primary"
+              },
+              {
+                "at": 0.5,
+                "color": "accent"
+              },
+              {
+                "at": 1.0,
+                "color": {
+                  "rgb": [
+                    255,
+                    120,
+                    0
+                  ]
+                }
+              }
+            ],
+            "shape": "angular",
+            "angle": 30.0,
+            "scale": 1.0,
+            "scroll": 0.3,
+            "wrap": "repeat"
+          },
+          "blend": "screen",
+          "opacity": 0.6
+        },
+        {
+          "source": {
+            "kind": "noise",
+            "stops": [
+              {
+                "at": 0.0,
+                "color": "primary"
+              },
+              {
+                "at": 0.5,
+                "color": "accent"
+              },
+              {
+                "at": 1.0,
+                "color": {
+                  "rgb": [
+                    255,
+                    120,
+                    0
+                  ]
+                }
+              }
+            ],
+            "scale": 4.0,
+            "speed": 0.8
+          },
+          "blend": "multiply",
+          "opacity": 0.5
+        },
+        {
+          "source": {
+            "kind": "wave",
+            "a": "primary",
+            "b": "accent",
+            "scale": 2.0,
+            "period": 5.0
+          },
+          "blend": "add",
+          "opacity": 0.3
+        },
+        {
+          "source": {
+            "kind": "aurora",
+            "a": "primary",
+            "b": "accent"
+          },
+          "blend": "lighten",
+          "opacity": 0.5
+        },
+        {
+          "source": {
+            "kind": "sparkle",
+            "color": {
+              "rgb": [
+                255,
+                255,
+                255
+              ]
+            },
+            "background": {
+              "rgb": [
+                0,
+                0,
+                0
+              ]
+            },
+            "density": 0.4,
+            "rate": 1.5
+          },
+          "blend": "lighten"
+        },
+        {
+          "source": {
+            "kind": "ripple",
+            "color": "accent",
+            "background": {
+              "rgb": [
+                0,
+                0,
+                0
+              ]
+            },
+            "width": 0.04,
+            "speed": 0.6,
+            "life": 1.5,
+            "rain": 2.0
+          },
+          "blend": "add"
+        },
+        {
+          "source": {
+            "kind": "breath",
+            "color": "primary",
+            "period": 3.0
+          },
+          "blend": "multiply",
+          "opacity": 0.4
+        }
+      ]
+    },
+    "custom_name": "Stress (8 layers)"
+  }
+}

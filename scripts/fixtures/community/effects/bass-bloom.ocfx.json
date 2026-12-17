@@ -1,0 +1,44 @@
+{
+  "format": "openchroma.effect",
+  "version": 1,
+  "id": "bass-bloom",
+  "name": "Bass bloom",
+  "author": "OpenChroma",
+  "description": "A slow colour sweep that blooms with the bass of whatever is playing.",
+  "license": "CC0-1.0",
+  "tags": ["music", "party"],
+  "revision": 1,
+  "defaults": { "color": [255, 40, 160], "accent": [40, 160, 255], "speed": 1.0 },
+  "effect": {
+    "layers": [
+      {
+        "source": {
+          "kind": "gradient",
+          "stops": [
+            { "at": 0.0, "color": "primary" },
+            { "at": 1.0, "color": "accent" }
+          ],
+          "shape": "linear",
+          "angle": 0.0,
+          "scale": 1.0,
+          "scroll": 0.1,
+          "wrap": "mirror"
+        },
+        "opacity": 0.5
+      },
+      {
+        "source": {
+          "kind": "audio",
+          "mode": "level",
+          "axis": "radius",
+          "color": "primary",
+          "accent": "accent",
+          "background": { "rgb": [0, 0, 0] },
+          "sensitivity": 1.2
+        },
+        "blend": "add",
+        "drive": { "input": "bass", "amount": 0.8 }
+      }
+    ]
+  }
+}

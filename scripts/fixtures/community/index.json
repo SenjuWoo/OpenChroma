@@ -1,0 +1,48 @@
+{
+  "format": "openchroma.index",
+  "version": 1,
+  "name": "Sample community library",
+  "updated": "2026-12-16",
+  "submit_url": "https://github.com/example/openchroma-library/issues/new",
+  "items": [
+    {
+      "id": "aurora-veil",
+      "name": "Aurora veil",
+      "author": "OpenChroma",
+      "description": "Northern lights in your colours with a few quiet stars on top.",
+      "tags": ["calm", "stars"],
+      "revision": 2,
+      "format_version": 1,
+      "path": "effects/aurora-veil.ocfx.json",
+      "sha256": "05c043e0f49bf1b0eabdc5adfbb1d7da00587b01b928e2abe1d21a651d1966aa",
+      "size": 744,
+      "needs": []
+    },
+    {
+      "id": "ember-keys",
+      "name": "Ember keys",
+      "author": "OpenChroma",
+      "description": "Glowing coals; every key you press sends out a warm ring.",
+      "tags": ["warm", "typing"],
+      "revision": 1,
+      "format_version": 1,
+      "path": "effects/ember-keys.ocfx.json",
+      "sha256": "517c5ee1893c640b778b7f07837889a080b8cb940fa1ba4a422be45d39271d68",
+      "size": 986,
+      "needs": ["keys"]
+    },
+    {
+      "id": "bass-bloom",
+      "name": "Bass bloom",
+      "author": "OpenChroma",
+      "description": "A slow colour sweep that blooms with the bass of whatever is playing.",
+      "tags": ["music", "party"],
+      "revision": 1,
+      "format_version": 1,
+      "path": "effects/bass-bloom.ocfx.json",
+      "sha256": "ca81c9b52be4dd576a9fd9dacb1f31c53ae1cd2bbacb6a1278d7bd8ceceacada",
+      "size": 1105,
+      "needs": ["audio"]
+    }
+  ]
+}

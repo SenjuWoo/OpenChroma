@@ -1,0 +1,7 @@
+/target/
+/private/
+/dist/
+/state/
+*.pdb
+*.tmp
+/.claude/worktrees/
