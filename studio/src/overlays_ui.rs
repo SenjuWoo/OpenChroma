@@ -6,11 +6,12 @@ use crate::{
     app::Studio,
     desk::{self, MINT, alpha},
     editor::{self, LayerDraft, LayerOp, SourceKind},
+    gradient_ui::{self, Palette},
     widgets,
 };
 use chroma_core::{
     Effect,
-    effect::{AudioMode, Axis, Blend, Layer, MAX_LAYERS, MAX_OVERLAYS, Paint, builtin},
+    effect::{AudioMode, Axis, Blend, ColorBy, Layer, MAX_LAYERS, MAX_OVERLAYS, Paint, builtin},
 };
 use eframe::egui::{self, Frame, Margin, Ui};
 
@@ -24,7 +25,7 @@ pub struct OverlayState {
 
 /// Quick-add choices: a label and the layer it adds. Each one blends so that its dark
 /// parts leave the effect underneath visible.
-fn presets() -> [(&'static str, LayerDraft); 7] {
+fn presets() -> [(&'static str, LayerDraft); 9] {
     let base = LayerDraft {
         blend: Blend::Add,
         background: Paint::Rgb([0, 0, 0]),
@@ -46,6 +47,28 @@ fn presets() -> [(&'static str, LayerDraft); 7] {
                 kind: SourceKind::Reactive,
                 color: Paint::Rgb([255, 255, 255]),
                 life: 0.9,
+                ..base.clone()
+            },
+        ),
+        (
+            "Gradient keys",
+            LayerDraft {
+                kind: SourceKind::Reactive,
+                gradient_on: true,
+                stops: gradient_ui::preset("Sunset"),
+                color_by: ColorBy::Progress,
+                life: 1.2,
+                ..base.clone()
+            },
+        ),
+        (
+            "Gradient ripples",
+            LayerDraft {
+                kind: SourceKind::Ripple,
+                gradient_on: true,
+                stops: gradient_ui::preset("Synthwave"),
+                color_by: ColorBy::Progress,
+                rain: 0.0,
                 ..base.clone()
             },
         ),
@@ -125,6 +148,7 @@ impl Studio {
         let effect = self.cfg.scene.effect;
         let colors = (self.cfg.scene.color, self.cfg.scene.accent);
         let mut bake = false;
+        let mut saved_changed = false;
         widgets::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 8.0;
@@ -141,6 +165,11 @@ impl Studio {
                  ripples into a rainbow, starlight into aurora, music into anything.",
             );
             let mut op = None;
+            let mut pal = Palette {
+                scene: colors,
+                saved: &mut self.cfg.gradients,
+                saved_changed: false,
+            };
             for i in 0..n {
                 let selected = self.overlays.selected == Some(i);
                 let layer = &mut self.overlays.drafts[i];
@@ -161,11 +190,12 @@ impl Studio {
                                 op = Some(o);
                             }
                             if selected {
-                                editor::layer_body(ui, i, layer, colors);
+                                editor::layer_body(ui, i, layer, &mut pal);
                             }
                         });
                     });
             }
+            saved_changed = pal.saved_changed;
             let drafts = &mut self.overlays.drafts;
             let sel = &mut self.overlays.selected;
             match op {
@@ -238,6 +268,9 @@ impl Studio {
         }
         if bake {
             self.bake_overlays();
+        }
+        if saved_changed {
+            self.changed();
         }
     }
 

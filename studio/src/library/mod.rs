@@ -16,8 +16,10 @@ use chroma_core::{EffectDef, Rgb, Scene};
 use serde::{Deserialize, Serialize};
 
 pub const FORMAT: &str = "openchroma.effect";
-/// Highest file format version this build reads.
-pub const VERSION: u32 = 1;
+/// Highest file format version this build reads. Files are written with the lowest
+/// version that holds them ([`EffectDef::format_version`], ADR-028), so effects without
+/// gradient fills still open in 0.3.x.
+pub const VERSION: u32 = 2;
 pub const MAX_FILE_BYTES: usize = 64 * 1024;
 pub const MAX_ID: usize = 48;
 pub const MAX_NAME: usize = 48;
@@ -28,7 +30,7 @@ pub const MAX_LICENSE: usize = 48;
 pub const DEFAULT_LICENSE: &str = "CC0-1.0";
 pub const NEWER: &str = "This effect needs a newer OpenChroma";
 
-/// Source kinds of format 1. A new kind needs a new format version.
+/// Source kinds of formats 1 and 2. A new kind needs a new format version.
 pub const KNOWN_KINDS: [&str; 12] = [
     "solid", "breath", "wave", "spectrum", "aurora", "screen", "gradient", "noise", "sparkle",
     "ripple", "reactive", "audio",
@@ -91,7 +93,7 @@ impl EffectFile {
         let name = clean_line(name);
         EffectFile {
             format: FORMAT.into(),
-            version: VERSION,
+            version: def.format_version(),
             id: slug(&name),
             name,
             author: String::new(),
@@ -485,13 +487,42 @@ mod tests {
     }
 
     #[test]
+    fn files_carry_the_lowest_format_that_holds_them() {
+        use chroma_core::effect::{ColorBy, Fill, Paint, Source, Stop};
+        let plain = sample();
+        assert_eq!(plain.version, 1, "no gradient fill: still opens in 0.3.x");
+        let mut def = builtin(Effect::Reactive).unwrap();
+        if let Source::Reactive { gradient, .. } = &mut def.layers[1].source {
+            *gradient = Some(Fill {
+                stops: vec![
+                    Stop {
+                        at: 0.0,
+                        color: Paint::Primary,
+                    },
+                    Stop {
+                        at: 1.0,
+                        color: Paint::Rgb([255, 0, 0]),
+                    },
+                ],
+                by: ColorBy::Random,
+            });
+        }
+        let file = EffectFile::new("Hot keys", def, Defaults::default());
+        assert_eq!(file.version, 2);
+        let back = parse(to_json(&file).as_bytes()).unwrap();
+        assert_eq!(back, file);
+        let back = from_text(&share_code(&file).unwrap()).unwrap();
+        assert_eq!(back, file);
+    }
+
+    #[test]
     fn unknown_kind_says_newer_version() {
         let mut v: serde_json::Value = serde_json::from_str(&to_json(&sample())).unwrap();
         v["effect"]["layers"][1]["source"] = serde_json::json!({ "kind": "shader", "code": "x" });
         let err = parse(v.to_string().as_bytes()).unwrap_err();
         assert_eq!(err, NEWER);
         let mut v: serde_json::Value = serde_json::from_str(&to_json(&sample())).unwrap();
-        v["version"] = 2.into();
+        v["version"] = (VERSION + 1).into();
         // Even with fields this version does not know.
         v["min_app"] = "0.4".into();
         assert_eq!(parse(v.to_string().as_bytes()).unwrap_err(), NEWER);

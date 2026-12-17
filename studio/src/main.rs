@@ -9,6 +9,7 @@ mod desk;
 mod drawers;
 mod editor;
 mod geometry;
+mod gradient_ui;
 mod inspector;
 mod library;
 mod live;

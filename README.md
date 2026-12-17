@@ -19,7 +19,8 @@ One small, fast lighting app for Windows. It covers Razer, ASUS ROG / Aura, Logi
   - Music: lights react to whatever your PC is playing.
   - Screen ambience and Off.
 
-  Each effect has its own colours, brightness, speed and options. For example, ripple and reactive can take a new colour on every press.
+  Each effect has its own colours, brightness, speed and options. For example, ripple and reactive can take a new colour on every press, or a gradient.
+- **Gradients for key presses and more.** Key glow, ripples, starlight, breathing and music can take their colours from a gradient instead of one colour: a press can change colour as it fades, each press can pick a random colour from it, or the colour can follow where the key sits. Build your own on a bar with markers (click to add a colour, drag to move, right-click to remove, up to 16), start from 12 ready-made ones such as Fire, Ocean, Synthwave or Equalizer, and save your own by name.
 - **Make your own effects.** The layer editor stacks up to 8 layers.
   - Each layer has a source: solid, gradient, wave, spectrum, aurora, starlight, ripple, key glow, music or screen.
   - Each layer has a blend: normal, add, lighten, multiply or screen.

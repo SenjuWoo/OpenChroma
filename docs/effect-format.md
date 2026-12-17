@@ -1,7 +1,7 @@
 # OpenChroma effect files and share codes
 
 This page describes how OpenChroma stores and shares lighting effects. It covers format
-version 1. The rules come from ADR-017 and ADR-021 in `docs/DECISIONS.md`.
+versions 1 and 2. The rules come from ADR-017, ADR-021 and ADR-028 in `docs/DECISIONS.md`.
 
 An effect is a stack of 1 to 8 layers, drawn from the bottom up. Each layer has a
 *source* (what it draws), a *blend* (how it combines with the layers below it), an
@@ -58,7 +58,7 @@ An effect file is UTF-8 JSON of at most 64 KiB:
 | Field | Required | Rules |
 |---|---|---|
 | `format` | yes | Always `"openchroma.effect"`. |
-| `version` | yes | Format version, an integer of 1 or more. This page describes version 1. |
+| `version` | yes | Format version, an integer of 1 or more. This page describes versions 1 and 2. OpenChroma writes the lowest version that holds the effect: 2 only when a layer uses a gradient fill or more than 8 stops. |
 | `id` | yes | 1 to 48 characters from `a-z`, `0-9` and `-`. Windows device names (`con`, `prn`, `aux`, `nul`, `com0`-`com9`, `lpt0`-`lpt9`) are not allowed. The id is the only thing a file name is built from: `<id>.ocfx.json`. |
 | `name` | yes | 1 to 48 characters after cleaning (see below). |
 | `author` | no | At most 48 characters. Empty by default. |
@@ -101,9 +101,37 @@ Effects that use `primary` and `accent` can be recoloured by whoever applies the
 
 ### Colour stops
 
-Gradient and noise sources take `stops`: 2 to 8 entries of
-`{ "at": position, "color": paint }`, with `at` from 0 to 1. Stops may be in any order;
-they are sorted by position before drawing.
+Gradient and noise sources take `stops`: 2 to 16 entries of
+`{ "at": position, "color": paint }`, with `at` from 0 to 1 (version 1 allows at most 8).
+Stops may be in any order; they are sorted by position before drawing.
+
+### Gradient fills (version 2)
+
+`breath`, `sparkle`, `ripple`, `reactive` and `audio` can take an optional `gradient`:
+
+```json
+"gradient": {
+  "stops": [
+    { "at": 0.0, "color": { "rgb": [255, 240, 170] } },
+    { "at": 0.4, "color": { "rgb": [255, 120, 0] } },
+    { "at": 1.0, "color": "accent" }
+  ],
+  "by": "progress"
+}
+```
+
+When it is there, the layer takes its colours from the gradient instead of `color` (and
+`accent` for audio), and `rainbow` is ignored. `stops` follow the rules above; `by` says
+where on the gradient each light takes its colour (default `"progress"`):
+
+| `by` | `reactive` | `ripple` | `sparkle` | `breath` | `audio` |
+|---|---|---|---|---|---|
+| `"progress"` | changes as the glow fades | changes as the ring spreads | changes as the star twinkles | the next stop's colour each breath | by loudness (each bar's height in bars and spectrum mode) |
+| `"distance"` | from the key outward | across the ring's width | from the middle of the desk | from the middle of the desk | from the middle of the desk |
+| `"random"` | a random point each press | a random point each ring | a random point each twinkle | a random point each breath | a fixed random point per light |
+| `"position"` | where the light sits, left to right | where the light sits, left to right | where the light sits, left to right | where the light sits, left to right | along the bars' axis (left to right in level mode) |
+
+Breathing changes colour at the dark point between breaths.
 
 ### Sources
 
@@ -171,12 +199,14 @@ is drawn, overlays included.
 
 ## Versioning
 
-- Readers accept `version` up to the highest version they know. This build reads version 1.
+- Readers accept `version` up to the highest version they know. This build reads versions
+  1 and 2. Writers use the lowest version that holds the effect, so effects without
+  gradient fills still open in OpenChroma 0.3.
 - `format` and `version` are checked before anything else, so a newer file is reported as
   "This effect needs a newer OpenChroma" rather than as a damaged file.
 - Adding a source kind, or changing the meaning of an existing field, raises the version.
-  A version 1 reader that meets an unknown source `kind` also reports that a newer
-  OpenChroma is needed.
+  A reader that meets an unknown source `kind` also reports that a newer OpenChroma is
+  needed.
 - Unknown fields are refused, so a field that matters can never be silently ignored.
 - A newer writer that only adds optional information still raises the version, so older
   readers say what to do instead of failing on an unknown field.

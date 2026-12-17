@@ -14,7 +14,10 @@ use std::f32::consts::{PI, TAU};
 pub const MAX_LAYERS: usize = 8;
 /// Layers a scene may stack on top of any effect (`Scene::overlays`).
 pub const MAX_OVERLAYS: usize = 4;
-pub const MAX_STOPS: usize = 8;
+/// Colour stops in one gradient. Format 1 allowed 8; more need format 2 (ADR-028).
+pub const MAX_STOPS: usize = 16;
+/// Stops a format 1 file may carry.
+pub const V1_STOPS: usize = 8;
 /// Key events kept in a frame (the agent's ring size).
 pub const MAX_KEYS: usize = 16;
 /// Audio spectrum bands from the audio helper.
@@ -64,6 +67,33 @@ pub struct Stop {
     /// Position 0..1 along the gradient.
     pub at: f32,
     pub color: Paint,
+}
+
+/// Where on a [`Fill`] gradient a light takes its colour from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ColorBy {
+    /// How far along the event is: a key glow fading, a ring spreading, a star
+    /// twinkling, the next colour each breath; for music, how loud it is.
+    #[default]
+    Progress,
+    /// Distance from the event's middle: the pressed key, across a ring's width; the
+    /// middle of the desk for stars, breathing and music.
+    Distance,
+    /// A random point for each press, ring, star, breath or light.
+    Random,
+    /// Where the light sits on the desk, left to right (for music bars, along the bars).
+    Position,
+}
+
+/// A gradient that colours a key glow, ring, star, breath or music layer in place of
+/// its single colour (format 2, ADR-028).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fill {
+    pub stops: Vec<Stop>,
+    #[serde(default)]
+    pub by: ColorBy,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,6 +173,9 @@ pub enum Source {
         /// Seconds per breath.
         #[serde(default = "breath_period")]
         period: f32,
+        /// Colours from a gradient instead of `color`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gradient: Option<Fill>,
     },
     Wave {
         a: Paint,
@@ -192,6 +225,9 @@ pub enum Source {
         density: f32,
         /// Twinkles per second per LED slot.
         rate: f32,
+        /// Colours from a gradient instead of `color`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gradient: Option<Fill>,
     },
     /// Rings from key presses, plus optional ambient drops.
     Ripple {
@@ -209,6 +245,9 @@ pub enum Source {
         /// Each ring gets its own colour instead of `color`.
         #[serde(default, skip_serializing_if = "is_false")]
         rainbow: bool,
+        /// Colours from a gradient instead of `color`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gradient: Option<Fill>,
     },
     /// Pressed keys light up and fade out where they sit on the desk.
     Reactive {
@@ -223,6 +262,9 @@ pub enum Source {
         /// Each press gets its own colour instead of `color`.
         #[serde(default, skip_serializing_if = "is_false")]
         rainbow: bool,
+        /// Colours from a gradient instead of `color`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gradient: Option<Fill>,
     },
     Audio {
         mode: AudioMode,
@@ -232,6 +274,9 @@ pub enum Source {
         background: Paint,
         #[serde(default = "one")]
         sensitivity: f32,
+        /// Colours from a gradient instead of `color`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gradient: Option<Fill>,
     },
 }
 
@@ -350,7 +395,8 @@ fn check(name: &str, v: f32, lo: f32, hi: f32) -> Result<(), String> {
     }
 }
 
-fn check_stops(stops: &[Stop]) -> Result<(), String> {
+/// Checks a stop list: 2 to [`MAX_STOPS`] stops, each at 0..1.
+pub fn check_stops(stops: &[Stop]) -> Result<(), String> {
     if !(2..=MAX_STOPS).contains(&stops.len()) {
         return Err(format!("a gradient needs 2 to {MAX_STOPS} colour stops"));
     }
@@ -359,10 +405,44 @@ fn check_stops(stops: &[Stop]) -> Result<(), String> {
         .try_for_each(|s| check("stop position", s.at, 0.0, 1.0))
 }
 
+impl Source {
+    /// The gradient fill of a key, ring, star, breath or music layer.
+    pub fn fill(&self) -> Option<&Fill> {
+        match self {
+            Source::Breath { gradient, .. }
+            | Source::Sparkle { gradient, .. }
+            | Source::Ripple { gradient, .. }
+            | Source::Reactive { gradient, .. }
+            | Source::Audio { gradient, .. } => gradient.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// The lowest effect file format that can hold this source (ADR-028).
+    pub fn format_version(&self) -> u32 {
+        let long = |stops: &[Stop]| stops.len() > V1_STOPS;
+        let v2 = match self {
+            Source::Gradient { stops, .. } | Source::Noise { stops, .. } => long(stops),
+            other => other.fill().is_some(),
+        };
+        if v2 { 2 } else { 1 }
+    }
+}
+
 impl EffectDef {
     /// Accepts a definition only when every number is finite and in range.
     pub fn validate(&self) -> Result<(), String> {
         self.validate_up_to(MAX_LAYERS)
+    }
+
+    /// The lowest effect file format that can hold this definition: 2 when any layer
+    /// uses a gradient fill or more than [`V1_STOPS`] stops, else 1 (ADR-028).
+    pub fn format_version(&self) -> u32 {
+        self.layers
+            .iter()
+            .map(|l| l.source.format_version())
+            .max()
+            .unwrap_or(1)
     }
 
     /// [`EffectDef::validate`] with a different layer cap: a scene's effect plus its
@@ -414,6 +494,9 @@ impl Layer {
         }
         if self.kinds.len() > 16 {
             return Err("too many device kinds".into());
+        }
+        if let Some(fill) = self.source.fill() {
+            check_stops(&fill.stops)?;
         }
         match &self.source {
             Source::Solid { .. } | Source::Aurora { .. } | Source::Screen => Ok(()),
@@ -507,6 +590,7 @@ pub fn builtin(effect: Effect) -> Option<EffectDef> {
         Effect::Breath => single(Source::Breath {
             color: Primary,
             period: breath_period(),
+            gradient: None,
         }),
         Effect::Wave => single(Source::Wave {
             a: Primary,
@@ -533,6 +617,7 @@ pub fn builtin(effect: Effect) -> Option<EffectDef> {
                         background: BLACK,
                         density: 0.35,
                         rate: 0.6,
+                        gradient: None,
                     },
                     Blend::Lighten,
                     1.0,
@@ -551,6 +636,7 @@ pub fn builtin(effect: Effect) -> Option<EffectDef> {
                         life: 1.4,
                         rain: 0.6,
                         rainbow: false,
+                        gradient: None,
                     },
                     Blend::Lighten,
                     1.0,
@@ -567,6 +653,7 @@ pub fn builtin(effect: Effect) -> Option<EffectDef> {
                         radius: reactive_radius(),
                         life: reactive_life(),
                         rainbow: false,
+                        gradient: None,
                     },
                     Blend::Lighten,
                     1.0,
@@ -584,6 +671,7 @@ pub fn builtin(effect: Effect) -> Option<EffectDef> {
                         accent: Accent,
                         background: BLACK,
                         sensitivity: 1.0,
+                        gradient: None,
                     },
                     Blend::Lighten,
                     1.0,
@@ -621,10 +709,40 @@ struct Prepared {
     kinds: Vec<Kind>,
 }
 
+/// The colour of a key, ring, star, breath or music layer, resolved.
+#[derive(Clone, Debug)]
+enum Tint {
+    One(Rgb),
+    /// A saturated colour per press or ring.
+    Rainbow,
+    Ramp(Vec<(f32, Rgb)>, ColorBy),
+}
+
+impl Tint {
+    /// The colour for an event. `progress`, `distance` and `random` are 0..1 for this
+    /// event; `rainbow` is the event's rainbow colour; `x` is the LED's place.
+    fn pick(&self, progress: f32, distance: f32, random: f32, rainbow: Rgb, x: f32) -> Rgb {
+        match self {
+            Tint::One(c) => *c,
+            Tint::Rainbow => rainbow,
+            Tint::Ramp(stops, by) => ramp(
+                stops,
+                match by {
+                    ColorBy::Progress => progress,
+                    ColorBy::Distance => distance,
+                    ColorBy::Random => random,
+                    ColorBy::Position => x,
+                }
+                .clamp(0.0, 1.0),
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum Ready {
     Solid(Rgb),
-    Breath(Rgb, f32),
+    Breath(Tint, f32),
     Wave(Rgb, Rgb, f32, f32),
     Spectrum(f32, f32),
     Aurora(Rgb, Rgb),
@@ -643,26 +761,24 @@ enum Ready {
         speed: f32,
     },
     Sparkle {
-        color: Rgb,
+        tint: Tint,
         background: Rgb,
         density: f32,
         rate: f32,
     },
     Ripple {
-        color: Rgb,
+        tint: Tint,
         background: Rgb,
         width: f32,
         speed: f32,
         life: f32,
         rain: f32,
-        rainbow: bool,
     },
     Reactive {
-        color: Rgb,
+        tint: Tint,
         background: Rgb,
         radius: f32,
         life: f32,
-        rainbow: bool,
     },
     Audio {
         mode: AudioMode,
@@ -671,6 +787,7 @@ enum Ready {
         accent: Rgb,
         background: Rgb,
         sensitivity: f32,
+        ramp: Option<(Vec<(f32, Rgb)>, ColorBy)>,
     },
 }
 
@@ -690,13 +807,22 @@ impl Program {
             v.sort_by(|a, b| a.0.total_cmp(&b.0));
             v
         };
+        let tint = |color: Paint, rainbow: bool, fill: &Option<Fill>| match fill {
+            Some(f) => Tint::Ramp(stops(&f.stops), f.by),
+            None if rainbow => Tint::Rainbow,
+            None => Tint::One(paint(color)),
+        };
         let layers = def
             .layers
             .iter()
             .map(|l| Prepared {
                 source: match &l.source {
                     Source::Solid { color } => Ready::Solid(paint(*color)),
-                    Source::Breath { color, period } => Ready::Breath(paint(*color), *period),
+                    Source::Breath {
+                        color,
+                        period,
+                        gradient,
+                    } => Ready::Breath(tint(*color, false, gradient), *period),
                     Source::Wave {
                         a,
                         b,
@@ -738,8 +864,9 @@ impl Program {
                         background,
                         density,
                         rate,
+                        gradient,
                     } => Ready::Sparkle {
-                        color: paint(*color),
+                        tint: tint(*color, false, gradient),
                         background: paint(*background),
                         density: *density,
                         rate: *rate,
@@ -752,14 +879,14 @@ impl Program {
                         life,
                         rain,
                         rainbow,
+                        gradient,
                     } => Ready::Ripple {
-                        color: paint(*color),
+                        tint: tint(*color, *rainbow, gradient),
                         background: paint(*background),
                         width: *width,
                         speed: *speed,
                         life: *life,
                         rain: *rain,
-                        rainbow: *rainbow,
                     },
                     Source::Reactive {
                         color,
@@ -767,12 +894,12 @@ impl Program {
                         radius,
                         life,
                         rainbow,
+                        gradient,
                     } => Ready::Reactive {
-                        color: paint(*color),
+                        tint: tint(*color, *rainbow, gradient),
                         background: paint(*background),
                         radius: *radius,
                         life: *life,
-                        rainbow: *rainbow,
                     },
                     Source::Audio {
                         mode,
@@ -781,6 +908,7 @@ impl Program {
                         accent: a,
                         background,
                         sensitivity,
+                        gradient,
                     } => Ready::Audio {
                         mode: *mode,
                         axis: *axis,
@@ -788,6 +916,7 @@ impl Program {
                         accent: paint(*a),
                         background: paint(*background),
                         sensitivity: *sensitivity,
+                        ramp: gradient.as_ref().map(|f| (stops(&f.stops), f.by)),
                     },
                 },
                 blend: l.blend,
@@ -917,6 +1046,24 @@ pub(crate) fn spectrum(h: f32) -> Rgb {
     })
 }
 
+/// The colour of a stop list at `p` (0..1), `paint` resolving the scene colours: what
+/// the renderer shows there. Black for an empty list. For previews.
+pub fn gradient_at(stops: &[Stop], paint: impl Fn(Paint) -> Rgb, p: f32) -> Rgb {
+    let mut v: Vec<(f32, Rgb)> = stops.iter().map(|s| (s.at, paint(s.color))).collect();
+    if v.is_empty() {
+        return [0; 3];
+    }
+    v.sort_by(|a, b| a.0.total_cmp(&b.0));
+    ramp(
+        &v,
+        if p.is_finite() {
+            p.clamp(0.0, 1.0)
+        } else {
+            0.0
+        },
+    )
+}
+
 fn ramp(stops: &[(f32, Rgb)], p: f32) -> Rgb {
     let first = stops[0];
     if p <= first.0 {
@@ -968,12 +1115,26 @@ fn value_noise(x: f32, y: f32, z: f32) -> f32 {
     lerp(plane(iz), plane(iz + 1), fz)
 }
 
-/// Distance on the canvas with x in canvas widths and y scaled to the same unit.
-/// A stable, saturated colour per key press.
-fn press_colour(at_ms: u64) -> Rgb {
-    spectrum(unit(hash(at_ms as u32 ^ (at_ms >> 32) as u32)))
+/// A stable random 0..1 per key press.
+fn press_random(at_ms: u64) -> f32 {
+    unit(hash(at_ms as u32 ^ (at_ms >> 32) as u32))
 }
 
+/// A stable, saturated colour per key press.
+fn press_colour(at_ms: u64) -> Rgb {
+    spectrum(press_random(at_ms))
+}
+
+/// Distance from the middle of the desk: 0 there, about 1 at the edges.
+fn centre_distance(x: f32, y: f32) -> f32 {
+    (canvas_distance(x, y, 0.5, 0.5) * 2.0).min(1.0)
+}
+
+fn ramp_at(stops: &[(f32, Rgb)], p: f32) -> Rgb {
+    ramp(stops, p.clamp(0.0, 1.0))
+}
+
+/// Distance on the canvas with x in canvas widths and y scaled to the same unit.
 fn canvas_distance(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     let dx = ax - bx;
     let dy = (ay - by) / crate::CANVAS_ASPECT;
@@ -994,7 +1155,21 @@ impl Ready {
         let (x, y) = (led.x, led.y);
         match *self {
             Ready::Solid(c) => c,
-            Ready::Breath(c, period) => mix([0; 3], c, 0.53 + 0.47 * (TAU * t / period).cos()),
+            Ready::Breath(ref tint, period) => {
+                // A new breath starts at the dark point, so its colour changes unseen.
+                let n = (t / period + 0.5).floor();
+                let c = match tint {
+                    // Each breath shows the next stop's own colour (stops are sorted).
+                    Tint::Ramp(stops, ColorBy::Progress) if !stops.is_empty() => {
+                        stops[n.rem_euclid(stops.len() as f32) as usize % stops.len()].1
+                    }
+                    _ => {
+                        let random = unit(n as i64 as u32 ^ 0x2545_F491);
+                        tint.pick(0.0, centre_distance(x, y), random, [0; 3], x)
+                    }
+                };
+                mix([0; 3], c, 0.53 + 0.47 * (TAU * t / period).cos())
+            }
             Ready::Wave(a, b, scale, period) => mix(
                 a,
                 b,
@@ -1044,7 +1219,7 @@ impl Ready {
                 ramp(stops, n)
             }
             Ready::Sparkle {
-                color,
+                ref tint,
                 background,
                 density,
                 rate,
@@ -1058,31 +1233,37 @@ impl Ready {
                 let lit = unit(led.seed.wrapping_mul(31) ^ (slot as i64 as u32)) < density;
                 if lit {
                     let env = (PI * frac).sin();
-                    mix(background, color, env * env)
+                    let random = unit(led.seed ^ (slot as i64 as u32).wrapping_mul(0x9E37_79B9));
+                    let c = tint.pick(frac, centre_distance(x, y), random, [255; 3], x);
+                    mix(background, c, env * env)
                 } else {
                     background
                 }
             }
             Ready::Ripple {
-                color,
+                ref tint,
                 background,
                 width,
                 speed,
                 life,
                 rain,
-                rainbow,
             } => {
-                let mut k = 0.0f32;
-                let mut tint = color;
+                // The strongest ring at this LED decides its colour.
+                let mut best = (0.0f32, [0u8; 3]);
                 for key in frame.keys.iter().take(MAX_KEYS) {
                     let age = frame.now_ms.saturating_sub(key.at_ms) as f32 / 1000.0;
                     let d = canvas_distance(x, y, key.x, key.y);
                     let v = ring(d, age, width, speed, life);
-                    if v > k {
-                        k = v;
-                        if rainbow {
-                            tint = press_colour(key.at_ms);
-                        }
+                    if v > best.0 {
+                        let across = 0.5 + (d - age * speed) / (4.0 * width);
+                        let c = tint.pick(
+                            age / life,
+                            across,
+                            press_random(key.at_ms),
+                            press_colour(key.at_ms),
+                            x,
+                        );
+                        best = (v, c);
                     }
                 }
                 if rain > 0.0 {
@@ -1095,42 +1276,46 @@ impl Ready {
                         let (dx, dy) = (unit(id ^ 0xA341_316C), unit(id ^ 0xC801_3EA4));
                         let age = (pos - pos.floor()) * period;
                         let d = canvas_distance(x, y, dx, dy);
-                        let v = ring(d, age, width, speed, life.min(period)) * 0.8;
-                        if v > k {
-                            k = v;
-                            if rainbow {
-                                tint = spectrum(unit(id ^ 0x5BD1_E995));
-                            }
+                        let drop_life = life.min(period);
+                        let v = ring(d, age, width, speed, drop_life) * 0.8;
+                        if v > best.0 {
+                            let across = 0.5 + (d - age * speed) / (4.0 * width);
+                            let random = unit(id ^ 0x5BD1_E995);
+                            let c = tint.pick(age / drop_life, across, random, spectrum(random), x);
+                            best = (v, c);
                         }
                     }
                 }
-                mix(background, tint, k)
+                mix(background, best.1, best.0)
             }
             Ready::Reactive {
-                color,
+                ref tint,
                 background,
                 radius,
                 life,
-                rainbow,
             } => {
-                let mut k = 0.0f32;
-                let mut tint = color;
+                let mut best = (0.0f32, [0u8; 3]);
                 for key in frame.keys.iter().take(MAX_KEYS) {
                     let age = frame.now_ms.saturating_sub(key.at_ms) as f32 / 1000.0;
                     if age >= life {
                         continue;
                     }
-                    let near = (1.0 - canvas_distance(x, y, key.x, key.y) / radius).clamp(0.0, 1.0);
+                    let dist = canvas_distance(x, y, key.x, key.y) / radius;
+                    let near = (1.0 - dist).clamp(0.0, 1.0);
                     let fade = 1.0 - age / life;
                     let v = near * near * (3.0 - 2.0 * near) * fade * fade;
-                    if v > k {
-                        k = v;
-                        if rainbow {
-                            tint = press_colour(key.at_ms);
-                        }
+                    if v > best.0 {
+                        let c = tint.pick(
+                            age / life,
+                            dist,
+                            press_random(key.at_ms),
+                            press_colour(key.at_ms),
+                            x,
+                        );
+                        best = (v, c);
                     }
                 }
-                mix(background, tint, k)
+                mix(background, best.1, best.0)
             }
             Ready::Audio {
                 mode,
@@ -1139,6 +1324,7 @@ impl Ready {
                 accent,
                 background,
                 sensitivity,
+                ref ramp,
             } => {
                 let a = &frame.audio;
                 let p = match axis {
@@ -1147,21 +1333,30 @@ impl Ready {
                     Axis::Radius => canvas_distance(x, y, 0.5, 0.5) * 2.0,
                 }
                 .clamp(0.0, 0.999);
-                match mode {
-                    AudioMode::Level => mix(background, color, a.level * sensitivity),
+                let v = match mode {
+                    AudioMode::Level => a.level,
                     AudioMode::Bars | AudioMode::Spectrum => {
                         let f = p * (BANDS - 1) as f32;
                         let i = f.floor() as usize;
-                        let v = a.bands[i]
-                            + (a.bands[(i + 1).min(BANDS - 1)] - a.bands[i]) * (f - i as f32);
-                        let hue = if mode == AudioMode::Spectrum {
-                            mix(color, accent, p)
-                        } else {
-                            color
-                        };
-                        mix(background, hue, v * sensitivity)
+                        a.bands[i] + (a.bands[(i + 1).min(BANDS - 1)] - a.bands[i]) * (f - i as f32)
                     }
-                }
+                } * sensitivity;
+                let hue = match ramp {
+                    Some((stops, by)) => ramp_at(
+                        stops,
+                        match by {
+                            ColorBy::Progress => v,
+                            ColorBy::Distance => centre_distance(x, y),
+                            ColorBy::Random => unit(led.seed ^ 0x68E3_1DA4),
+                            // Level mode has no direction: across the desk.
+                            ColorBy::Position if mode == AudioMode::Level => x,
+                            ColorBy::Position => p,
+                        },
+                    ),
+                    None if mode == AudioMode::Spectrum => mix(color, accent, p),
+                    None => color,
+                };
+                mix(background, hue, v)
             }
         }
     }
@@ -1286,11 +1481,23 @@ mod tests {
                     color: paint(0.9),
                 },
             ];
+            let fill = |on: f32, by: f32| {
+                (on > 0.5).then(|| Fill {
+                    stops: stops.clone(),
+                    by: [
+                        ColorBy::Progress,
+                        ColorBy::Distance,
+                        ColorBy::Random,
+                        ColorBy::Position,
+                    ][by as usize],
+                })
+            };
             let source = match (f(0.0, 12.0)) as u32 {
                 0 => Source::Solid { color: paint(0.5) },
                 1 => Source::Breath {
                     color: paint(0.2),
                     period: f(0.5, 30.0),
+                    gradient: fill(f(0.0, 1.0), f(0.0, 3.99)),
                 },
                 2 => Source::Wave {
                     a: paint(0.1),
@@ -1325,6 +1532,7 @@ mod tests {
                     background: paint(0.9),
                     density: f(0.0, 1.0),
                     rate: f(0.05, 10.0),
+                    gradient: fill(f(0.0, 1.0), f(0.0, 3.99)),
                 },
                 9 => Source::Ripple {
                     color: paint(0.1),
@@ -1334,6 +1542,7 @@ mod tests {
                     life: f(0.1, 5.0),
                     rain: f(0.0, 10.0),
                     rainbow: f(0.0, 1.0) > 0.5,
+                    gradient: fill(f(0.0, 1.0), f(0.0, 3.99)),
                 },
                 10 => Source::Reactive {
                     color: paint(0.3),
@@ -1341,6 +1550,7 @@ mod tests {
                     radius: f(0.01, 0.5),
                     life: f(0.1, 5.0),
                     rainbow: f(0.0, 1.0) > 0.5,
+                    gradient: fill(f(0.0, 1.0), f(0.0, 3.99)),
                 },
                 _ => Source::Audio {
                     mode: [AudioMode::Level, AudioMode::Bars, AudioMode::Spectrum]
@@ -1350,6 +1560,7 @@ mod tests {
                     accent: paint(0.6),
                     background: paint(0.95),
                     sensitivity: f(0.1, 4.0),
+                    gradient: fill(f(0.0, 1.0), f(0.0, 3.99)),
                 },
             };
             let def = EffectDef {
@@ -1438,6 +1649,218 @@ mod tests {
         assert!(!serde_json::to_string(&def).unwrap().contains("rainbow"));
     }
 
+    fn red_to_blue(by: ColorBy) -> Option<Fill> {
+        Some(Fill {
+            stops: vec![
+                Stop {
+                    at: 0.0,
+                    color: Paint::Rgb([255, 0, 0]),
+                },
+                Stop {
+                    at: 1.0,
+                    color: Paint::Rgb([0, 0, 255]),
+                },
+            ],
+            by,
+        })
+    }
+
+    fn glow(by: ColorBy) -> EffectDef {
+        single(Source::Reactive {
+            color: Paint::Rgb([0, 255, 0]),
+            background: BLACK,
+            radius: 0.5,
+            life: 2.0,
+            rainbow: true,
+            gradient: red_to_blue(by),
+        })
+    }
+
+    #[test]
+    fn gradient_fills_colour_key_glows_by_progress_distance_random_and_place() {
+        let keys = [
+            KeyEvent {
+                at_ms: 10_000,
+                x: 0.5,
+                y: 0.5,
+            },
+            KeyEvent {
+                at_ms: 10_000 + 137,
+                x: 0.5,
+                y: 0.5,
+            },
+        ];
+        let at = |def: &EffectDef, now_ms: u64, x: f32, n: usize| {
+            let frame = Frame {
+                keys: &keys[..n],
+                ..Frame::at(now_ms as f32 / 1000.0, now_ms)
+            };
+            Program::new(def, [0; 3], [0; 3], 1.0).sample(&led(x, 0.5, 1), &frame)
+        };
+        // The gradient wins over the single colour and over rainbow.
+        let fresh = at(&glow(ColorBy::Progress), 10_000, 0.5, 1);
+        assert_eq!(fresh, [255, 0, 0], "start of the gradient on press");
+        let late = at(&glow(ColorBy::Progress), 11_000, 0.5, 1);
+        assert!(
+            late[0] == late[2] && late[0] > 0 && late[1] == 0,
+            "halfway: {late:?}"
+        );
+        let later = at(&glow(ColorBy::Progress), 11_500, 0.5, 1);
+        assert!(later[2] > later[0], "mostly blue near the end: {later:?}");
+        let centre = at(&glow(ColorBy::Distance), 10_000, 0.5, 1);
+        let edge = at(&glow(ColorBy::Distance), 10_000, 0.85, 1);
+        assert!(
+            centre[0] > centre[2] && edge[2] > edge[0],
+            "{centre:?} {edge:?}"
+        );
+        let left = at(&glow(ColorBy::Position), 10_000, 0.3, 1);
+        let right = at(&glow(ColorBy::Position), 10_000, 0.7, 1);
+        assert!(
+            left[0] > left[2] && right[2] > right[0],
+            "{left:?} {right:?}"
+        );
+        let one = at(&glow(ColorBy::Random), 10_137, 0.5, 1);
+        let other = at(&glow(ColorBy::Random), 10_137, 0.5, 2);
+        assert_ne!(one, other, "each press picks its own point");
+        assert_eq!(one, at(&glow(ColorBy::Random), 10_137, 0.5, 1), "stable");
+    }
+
+    #[test]
+    fn gradient_fills_colour_rings_stars_breaths_and_music() {
+        let keys = [KeyEvent {
+            at_ms: 10_000,
+            x: 0.5,
+            y: 0.5,
+        }];
+        let ripple = single(Source::Ripple {
+            color: Paint::Rgb([0, 255, 0]),
+            background: BLACK,
+            width: 0.05,
+            speed: 0.5,
+            life: 2.0,
+            rain: 0.0,
+            rainbow: false,
+            gradient: red_to_blue(ColorBy::Progress),
+        });
+        let frame = Frame {
+            keys: &keys,
+            ..Frame::at(11.0, 11_000)
+        };
+        // One second in, the ring is 0.5 out and halfway along the gradient.
+        let c = Program::new(&ripple, [0; 3], [0; 3], 1.0).sample(&led(1.0, 0.5, 1), &frame);
+        assert!(c[0] > 20 && c[0].abs_diff(c[2]) <= 2 && c[1] == 0, "{c:?}");
+
+        // Breathing takes the next stop's own colour each breath, wherever the stops sit.
+        let mut uneven = red_to_blue(ColorBy::Progress).unwrap();
+        uneven.stops.insert(
+            1,
+            Stop {
+                at: 0.2,
+                color: Paint::Rgb([0, 0, 0]),
+            },
+        );
+        uneven.stops[2].color = Paint::Rgb([0, 0, 255]);
+        let breath = single(Source::Breath {
+            color: Paint::Rgb([0, 255, 0]),
+            period: 4.0,
+            gradient: Some(uneven),
+        });
+        let p = Program::new(&breath, [0; 3], [0; 3], 1.0);
+        let at = |t: f32| p.sample(&led(0.5, 0.5, 1), &Frame::at(t, 0));
+        assert!(at(0.0)[0] > 200 && at(0.0)[2] == 0, "{:?}", at(0.0));
+        assert_eq!(at(4.0), [0, 0, 0], "the middle stop exactly, not a blend");
+        assert!(at(8.0)[2] > 200 && at(8.0)[0] == 0, "{:?}", at(8.0));
+        assert_eq!(at(12.0), at(0.0), "wraps round");
+
+        // Music: loud is the end of the gradient.
+        let music = single(Source::Audio {
+            mode: AudioMode::Level,
+            axis: Axis::X,
+            color: Paint::Rgb([0, 255, 0]),
+            accent: Paint::Rgb([0, 255, 0]),
+            background: BLACK,
+            sensitivity: 1.0,
+            gradient: red_to_blue(ColorBy::Progress),
+        });
+        let loud = Frame {
+            audio: Audio {
+                level: 1.0,
+                ..Audio::default()
+            },
+            ..Frame::at(1.0, 1000)
+        };
+        let c = Program::new(&music, [0; 3], [0; 3], 1.0).sample(&led(0.5, 0.5, 1), &loud);
+        assert_eq!(c, [0, 0, 255]);
+
+        // Stars take their colour from the gradient, never the single colour.
+        let stars = single(Source::Sparkle {
+            color: Paint::Rgb([0, 255, 0]),
+            background: BLACK,
+            density: 1.0,
+            rate: 1.0,
+            gradient: red_to_blue(ColorBy::Random),
+        });
+        let p = Program::new(&stars, [0; 3], [0; 3], 1.0);
+        for seed in 0..50 {
+            let c = p.sample(&led(0.5, 0.5, seed), &Frame::at(3.3, 0));
+            assert_eq!(c[1], 0, "{c:?}");
+        }
+    }
+
+    #[test]
+    fn gradient_fills_need_format_two_and_valid_stops() {
+        for e in Effect::ALL {
+            assert_eq!(builtin(e).unwrap().format_version(), 1, "{e:?}");
+        }
+        let def = glow(ColorBy::Random);
+        assert_eq!(def.format_version(), 2);
+        def.validate().unwrap();
+        let json = serde_json::to_string(&def).unwrap();
+        assert!(json.contains(r#""gradient":{"stops""#) && json.contains(r#""by":"random""#));
+        assert_eq!(serde_json::from_str::<EffectDef>(&json).unwrap(), def);
+        assert!(
+            !serde_json::to_string(&builtin(Effect::Reactive).unwrap())
+                .unwrap()
+                .contains("gradient")
+        );
+        // `by` defaults to progress; unknown fields inside the fill are refused.
+        let short = json.replace(r#","by":"random""#, "");
+        let back = serde_json::from_str::<EffectDef>(&short).unwrap();
+        assert_eq!(back.layers[0].source.fill().unwrap().by, ColorBy::Progress);
+        assert!(
+            serde_json::from_str::<EffectDef>(&json.replace(r#""by""#, r#""evil":1,"by""#))
+                .is_err()
+        );
+
+        let mut bad = def.clone();
+        if let Source::Reactive {
+            gradient: Some(f), ..
+        } = &mut bad.layers[0].source
+        {
+            f.stops.truncate(1);
+        }
+        assert!(bad.validate().is_err(), "a fill needs two stops");
+        let gradient = |n: usize| {
+            single(Source::Gradient {
+                stops: (0..n)
+                    .map(|i| Stop {
+                        at: i as f32 / n as f32,
+                        color: Paint::Primary,
+                    })
+                    .collect(),
+                shape: Shape::Linear,
+                angle: 0.0,
+                scale: 1.0,
+                scroll: 0.0,
+                wrap: Wrap::Clamp,
+            })
+        };
+        assert_eq!(gradient(V1_STOPS).format_version(), 1);
+        assert_eq!(gradient(V1_STOPS + 1).format_version(), 2);
+        gradient(MAX_STOPS).validate().unwrap();
+        assert!(gradient(MAX_STOPS + 1).validate().is_err());
+    }
+
     #[test]
     fn ripple_radius_follows_age() {
         let def = single(Source::Ripple {
@@ -1448,6 +1871,7 @@ mod tests {
             life: 2.0,
             rain: 0.0,
             rainbow: false,
+            gradient: None,
         });
         let p = Program::new(&def, [0; 3], [0; 3], 1.0);
         let keys = [KeyEvent {

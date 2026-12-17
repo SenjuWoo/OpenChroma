@@ -5,6 +5,8 @@ use crate::{
         Paint, PaintTool, RegionDrag, Studio, is_lamparray, kind_label, model_title, state_text,
     },
     desk::{self, BG, FAINT, MINT, MUTED, RAISED, TEXT, alpha, mix},
+    editor::{self, LayerDraft},
+    gradient_ui::Palette,
     widgets,
 };
 use chroma_core::{
@@ -329,8 +331,9 @@ impl Studio {
         desk::corner_masks(p, rect, 8.0, mask);
     }
 
-    /// Quick parameters for the effects where they matter (starlight, ripple, music).
-    /// Moving one edits a custom copy of the effect.
+    /// Quick parameters for the effects where they matter (starlight, ripple, music),
+    /// and the colours of the first key, ring, star, breathing or music layer: one
+    /// colour, rainbow or a gradient. Changing one edits a custom copy of the effect.
     fn effect_params(&mut self, ui: &mut Ui) {
         let scene = &self.cfg.scene;
         let def = match scene.effect {
@@ -384,7 +387,29 @@ impl Studio {
                 _ => {}
             }
         }
-        if def != before && def.validate().is_ok() {
+        let mut pal = Palette {
+            scene: (self.cfg.scene.color, self.cfg.scene.accent),
+            saved: &mut self.cfg.gradients,
+            saved_changed: false,
+        };
+        if let Some(layer) = def
+            .layers
+            .iter_mut()
+            .find(|l| LayerDraft::from_layer(l).takes_gradient())
+        {
+            let mut d = LayerDraft::from_layer(layer);
+            let was = d.clone();
+            ui.push_id("effect-colours", |ui| editor::colours(ui, &mut d, &mut pal));
+            if d != was {
+                layer.source = d.to_layer().source;
+            }
+        }
+        let saved_changed = pal.saved_changed;
+        let apply = def != before && def.validate().is_ok();
+        if saved_changed && !apply {
+            self.changed();
+        }
+        if apply {
             let scene = &mut self.cfg.scene;
             if scene.effect != Effect::Custom {
                 scene.custom_name = format!("{} (custom)", scene.effect.label());

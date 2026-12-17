@@ -66,6 +66,7 @@ fn decode(bytes: &[u8]) -> Result<Config, String> {
     }
     cfg.app.validate()?;
     cfg.validate_device_names()?;
+    cfg.validate_gradients()?;
     cfg.scene.validate()?;
     for scene in cfg.profiles.values() {
         scene.validate()?;

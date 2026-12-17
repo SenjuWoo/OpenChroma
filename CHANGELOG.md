@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.4.0 - 2026-12-17
+
+### Added
+- **Gradients for key presses and more.** Key glow, key ripples, starlight, breathing and music layers have a **Colours** choice: Single, Rainbow (key glow and ripples) or **Gradient**. With a gradient, **Colour by** picks how each light takes its colour:
+  - Key glow: changes as it fades, random each press, across the desk, or centre to edge.
+  - Ripples: changes as it spreads, random each ring, across the desk, or across the ring.
+  - Starlight: changes as it twinkles, random each star, across the desk, or from the middle.
+  - Breathing: the next colour each breath, random each breath, across the desk, or from the middle.
+  - Music: by loudness (green to red bars, for example), along the bars, random per light, or from the middle.
+- **Gradient editor**: a colour bar with markers. Click the bar to add a colour, drag a marker to move it, right-click a marker to remove it, and pick one to set its colour (Primary, Accent or any fixed colour) or position. **Reverse** and **Spread evenly** tidy it up. Every gradient in the app uses it, the Gradient and Clouds layers included.
+- **Ready-made gradients**: Your colours, Fire, Ocean, Sunset, Synthwave, Neon, Ice, Toxic, Lava, Forest, Candy, Equalizer and Rainbow.
+- **Saved gradients**: **Save…** keeps a gradient by name; it shows under **Gradients…** everywhere, in every profile.
+- The colour controls also sit right under the Reactive keys, Ripple, Starlight, Breathing and Music effects, so you don't need the layer editor for them.
+- On-top presets **Gradient keys** and **Gradient ripples**.
+
+### Changed
+- Gradients hold up to 16 colours (was 8).
+- Effect files that use a gradient fill or more than 8 colours are saved as format version 2. Every other effect is still saved as version 1 and opens in OpenChroma 0.3; OpenChroma 0.3 tells you a version 2 file needs a newer OpenChroma. Going back to 0.3 after using a gradient in your settings makes 0.3 set the settings file aside and start with defaults.
+
 ## 0.3.2 - 2026-12-17
 
 ### Added

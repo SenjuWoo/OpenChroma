@@ -469,7 +469,7 @@ optional list of device kinds it applies to. Sources in format 1:
 | Source | What it is |
 |---|---|
 | solid, breath, wave, spectrum, aurora, screen | the 0.2.0 effects, same math |
-| gradient | up to 8 stops; linear, radial or angular; scale, scroll speed, wrap |
+| gradient | up to 8 stops (16 in format 2, ADR-028); linear, radial or angular; scale, scroll speed, wrap |
 | noise | 2D value noise over time through a stop list |
 | sparkle | starlight: per-LED twinkles from a hash of LED identity and time slot |
 | ripple | rings or glows from key presses, plus optional ambient "rain" drops |
@@ -834,3 +834,32 @@ Decision:
 Evidence: the read path ran on the test board; the 0 -> 1 write path matches Armoury
 Crate's logged call but was not exercised by OpenChroma on hardware.
 
+## ADR-028 Gradient fills and effect format 2
+
+Status: accepted (0.4.0). Owner request: key-press colours (and similar layers) take a
+gradient, from ready-made ones or one the user builds on a bar with markers.
+
+Decision:
+1. `breath`, `sparkle`, `ripple`, `reactive` and `audio` take an optional
+   `gradient: { stops, by }`. `by` is `progress`, `distance`, `random` or `position`; each
+   source defines what those mean (docs/effect-format.md). A gradient wins over `rainbow`
+   and the single colour. Rendering stays a stateless function of the LED, the frame and
+   the event (ADR-018): a press's random point is a hash of its time.
+2. Gradients hold up to 16 stops (was 8).
+3. This is format 2. Writers set `version` to the lowest format that holds the effect
+   (`EffectDef::format_version`): 2 only with a gradient fill or more than 8 stops. 0.3.x
+   readers therefore still open every effect that does not use the new fields, and refuse
+   the rest with "needs a newer OpenChroma" instead of "unknown field". Amends ADR-021
+   item 4, which bumped the version for every writer. `settings.json` has no such gate: a
+   scene that uses a gradient fill makes 0.3.x set the settings file aside on downgrade,
+   as any newer field does.
+4. Saved gradients live in `settings.json` (`gradients`, at most 48, names at most 32
+   characters), global across profiles like device names. They are never part of an
+   effect file: an effect carries its own stops.
+5. The studio edits every stop list with one bar editor: click the bar to add a colour
+   sampled there, drag a marker, right-click to remove (2 stay), pick a marker to set
+   Primary, Accent or a fixed colour; ready-made gradients, Reverse, Spread evenly, Save.
+
+Rejected: a separate palette object referenced by name from effects (a shared effect would
+depend on the receiver's palettes); per-press state such as cycling through colours in
+press order (breaks stateless rendering; random and progress cover the use).

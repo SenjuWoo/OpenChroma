@@ -9,13 +9,14 @@
 use crate::{
     app::{Studio, Tone},
     desk::{self, CONTROL, CONTROL_HI, FAINT, MINT, MUTED, RAISED, TEXT, alpha, mix},
+    gradient_ui::{self, Palette},
     library, widgets,
 };
 use chroma_core::{
     Effect, Kind, Rgb,
     effect::{
-        AudioMode, Axis, Blend, Drive, EffectDef, Input, Layer, MAX_LAYERS, MAX_STOPS, Paint,
-        Shape, Source, Stop, Wrap, builtin,
+        AudioMode, Axis, Blend, ColorBy, Drive, EffectDef, Fill, Input, Layer, MAX_LAYERS,
+        MAX_STOPS, Paint, Shape, Source, Stop, Wrap, builtin,
     },
 };
 use eframe::egui::{self, Align2, Frame, Margin, RichText, Sense, Ui, pos2, vec2};
@@ -192,6 +193,10 @@ pub struct LayerDraft {
     pub radius: f32,
     /// A new colour for every key press (ripple, reactive).
     pub rainbow: bool,
+    /// Colours from `stops` instead of one colour (key glow, ripple, stars, breathing,
+    /// music); wins over `rainbow`.
+    pub gradient_on: bool,
+    pub color_by: ColorBy,
     pub mode: AudioMode,
     pub axis: Axis,
     pub sensitivity: f32,
@@ -234,6 +239,8 @@ impl Default for LayerDraft {
             rain: 0.6,
             radius: 0.05,
             rainbow: false,
+            gradient_on: false,
+            color_by: ColorBy::Progress,
             mode: AudioMode::Spectrum,
             axis: Axis::X,
             sensitivity: 1.0,
@@ -257,9 +264,14 @@ impl LayerDraft {
             kinds: layer.kinds.clone(),
             ..LayerDraft::default()
         };
+        if let Some(fill) = layer.source.fill() {
+            d.gradient_on = true;
+            d.stops = fill.stops.clone();
+            d.color_by = fill.by;
+        }
         match layer.source.clone() {
             Source::Solid { color } => d.color = color,
-            Source::Breath { color, period } => (d.color, d.period) = (color, period),
+            Source::Breath { color, period, .. } => (d.color, d.period) = (color, period),
             Source::Wave {
                 a,
                 b,
@@ -290,6 +302,7 @@ impl LayerDraft {
                 background,
                 density,
                 rate,
+                ..
             } => (d.color, d.background, d.density, d.rate) = (color, background, density, rate),
             Source::Ripple {
                 color,
@@ -299,6 +312,7 @@ impl LayerDraft {
                 life,
                 rain,
                 rainbow,
+                ..
             } => {
                 (d.color, d.background, d.width, d.ring_speed, d.life, d.rain) =
                     (color, background, width, speed, life, rain);
@@ -310,6 +324,7 @@ impl LayerDraft {
                 radius,
                 life,
                 rainbow,
+                ..
             } => {
                 (d.color, d.background, d.radius, d.life, d.rainbow) =
                     (color, background, radius, life, rainbow)
@@ -321,6 +336,7 @@ impl LayerDraft {
                 accent,
                 background,
                 sensitivity,
+                ..
             } => {
                 (
                     d.mode,
@@ -352,13 +368,34 @@ impl LayerDraft {
         stops
     }
 
+    /// Whether this kind of layer can take its colours from a gradient.
+    pub fn takes_gradient(&self) -> bool {
+        matches!(
+            self.kind,
+            SourceKind::Breath
+                | SourceKind::Sparkle
+                | SourceKind::Ripple
+                | SourceKind::Reactive
+                | SourceKind::Audio
+        )
+    }
+
+    fn fill(&self) -> Option<Fill> {
+        self.gradient_on.then(|| Fill {
+            stops: self.clean_stops(),
+            by: self.color_by,
+        })
+    }
+
     /// The layer, every number inside its valid range.
     pub fn to_layer(&self) -> Layer {
+        let rainbow = self.rainbow;
         let source = match self.kind {
             SourceKind::Solid => Source::Solid { color: self.color },
             SourceKind::Breath => Source::Breath {
                 color: self.color,
                 period: fit(self.period, &BREATH_PERIOD),
+                gradient: self.fill(),
             },
             SourceKind::Wave => Source::Wave {
                 a: self.color,
@@ -393,6 +430,7 @@ impl LayerDraft {
                 background: self.background,
                 density: fit(self.density, &DENSITY),
                 rate: fit(self.rate, &RATE),
+                gradient: self.fill(),
             },
             SourceKind::Ripple => Source::Ripple {
                 color: self.color,
@@ -401,14 +439,16 @@ impl LayerDraft {
                 speed: fit(self.ring_speed, &RING_SPEED),
                 life: fit(self.life, &LIFE),
                 rain: fit(self.rain, &RAIN),
-                rainbow: self.rainbow,
+                rainbow,
+                gradient: self.fill(),
             },
             SourceKind::Reactive => Source::Reactive {
                 color: self.color,
                 background: self.background,
                 radius: fit(self.radius, &RADIUS),
                 life: fit(self.life, &LIFE),
-                rainbow: self.rainbow,
+                rainbow,
+                gradient: self.fill(),
             },
             SourceKind::Audio => Source::Audio {
                 mode: self.mode,
@@ -417,6 +457,7 @@ impl LayerDraft {
                 accent: self.accent,
                 background: self.background,
                 sensitivity: fit(self.sensitivity, &SENSITIVITY),
+                gradient: self.fill(),
             },
         };
         let mut kinds: Vec<Kind> = Vec::new();
@@ -576,7 +617,11 @@ impl Studio {
                 scene_changed = true;
             }
         });
-        let scene_colors = (self.cfg.scene.color, self.cfg.scene.accent);
+        let mut pal = Palette {
+            scene: (self.cfg.scene.color, self.cfg.scene.accent),
+            saved: &mut self.cfg.gradients,
+            saved_changed: false,
+        };
         let n = self.editor.draft.layers.len();
         let mut op: Option<LayerOp> = None;
         for i in 0..n {
@@ -599,11 +644,12 @@ impl Studio {
                             op = Some(o);
                         }
                         if selected {
-                            layer_body(ui, i, layer, scene_colors);
+                            layer_body(ui, i, layer, &mut pal);
                         }
                     });
                 });
         }
+        scene_changed |= pal.saved_changed;
         match op {
             Some(LayerOp::Select(i)) => self.editor.selected = i,
             Some(LayerOp::Up(i)) if i + 1 < n => {
@@ -841,7 +887,12 @@ fn chevron(p: &egui::Painter, c: egui::Pos2, color: egui::Color32, up: bool) {
 }
 
 /// Select from a table of (value, label).
-fn pick<T: Copy + PartialEq>(ui: &mut Ui, id: &str, table: &[(T, &str)], value: &mut T) -> bool {
+pub(crate) fn pick<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    id: &str,
+    table: &[(T, &str)],
+    value: &mut T,
+) -> bool {
     let labels: Vec<String> = table.iter().map(|(_, l)| l.to_string()).collect();
     let mut idx = table.iter().position(|(v, _)| v == value).unwrap_or(0);
     if widgets::select(ui, id, &labels, &mut idx) {
@@ -852,7 +903,7 @@ fn pick<T: Copy + PartialEq>(ui: &mut Ui, id: &str, table: &[(T, &str)], value: 
     }
 }
 
-fn labelled(ui: &mut Ui, label: &str) {
+pub(crate) fn labelled(ui: &mut Ui, label: &str) {
     ui.label(RichText::new(label).font(desk::regular(13.5)).color(TEXT));
 }
 
@@ -874,7 +925,8 @@ fn pct(v: f32) -> String {
     format!("{:.0}%", v * 100.0)
 }
 
-pub(crate) fn layer_body(ui: &mut Ui, i: usize, d: &mut LayerDraft, scene: (Rgb, Rgb)) {
+pub(crate) fn layer_body(ui: &mut Ui, i: usize, d: &mut LayerDraft, pal: &mut Palette) {
+    let scene = pal.scene;
     labelled(ui, "Draws");
     let kinds: Vec<(SourceKind, &str)> = SourceKind::ALL.iter().map(|k| (*k, k.label())).collect();
     pick(ui, &format!("src-{i}"), &kinds, &mut d.kind);
@@ -883,7 +935,7 @@ pub(crate) fn layer_body(ui: &mut Ui, i: usize, d: &mut LayerDraft, scene: (Rgb,
             paint_row(ui, "Colour", &mut d.color, scene);
         }
         SourceKind::Breath => {
-            paint_row(ui, "Colour", &mut d.color, scene);
+            colours(ui, d, pal);
             num(
                 ui,
                 "Seconds per breath",
@@ -940,7 +992,8 @@ pub(crate) fn layer_body(ui: &mut Ui, i: usize, d: &mut LayerDraft, scene: (Rgb,
             });
             labelled(ui, "At the ends");
             pick(ui, &format!("wrap-{i}"), &WRAPS, &mut d.wrap);
-            stops_editor(ui, d, scene);
+            labelled(ui, "Colours");
+            gradient_ui::editor(ui, &mut d.stops, pal);
         }
         SourceKind::Noise => {
             num(ui, "Cloud size", &mut d.scale, NOISE_SCALE, |v| {
@@ -949,10 +1002,11 @@ pub(crate) fn layer_body(ui: &mut Ui, i: usize, d: &mut LayerDraft, scene: (Rgb,
             num(ui, "Drift speed", &mut d.noise_speed, NOISE_SPEED, |v| {
                 format!("{v:.2}x")
             });
-            stops_editor(ui, d, scene);
+            labelled(ui, "Colours");
+            gradient_ui::editor(ui, &mut d.stops, pal);
         }
         SourceKind::Sparkle => {
-            paint_row(ui, "Stars", &mut d.color, scene);
+            colours(ui, d, pal);
             paint_row(ui, "Between", &mut d.background, scene);
             num(ui, "Density", &mut d.density, DENSITY, pct);
             num(ui, "Twinkle rate", &mut d.rate, RATE, |v| {
@@ -960,7 +1014,7 @@ pub(crate) fn layer_body(ui: &mut Ui, i: usize, d: &mut LayerDraft, scene: (Rgb,
             });
         }
         SourceKind::Ripple => {
-            paint_row(ui, "Rings", &mut d.color, scene);
+            colours(ui, d, pal);
             paint_row(ui, "Between", &mut d.background, scene);
             num(ui, "Ring speed", &mut d.ring_speed, RING_SPEED, |v| {
                 format!("{v:.2}")
@@ -974,20 +1028,14 @@ pub(crate) fn layer_body(ui: &mut Ui, i: usize, d: &mut LayerDraft, scene: (Rgb,
                     format!("{v:.1}/s")
                 }
             });
-            widgets::row(ui, "New colour every ring", |ui| {
-                widgets::toggle(ui, &mut d.rainbow)
-            });
         }
         SourceKind::Reactive => {
-            paint_row(ui, "Glow", &mut d.color, scene);
+            colours(ui, d, pal);
             paint_row(ui, "Between", &mut d.background, scene);
             num(ui, "Glow size", &mut d.radius, RADIUS, |v| {
                 format!("{v:.2}")
             });
             num(ui, "Fade time", &mut d.life, LIFE, |v| format!("{v:.1} s"));
-            widgets::row(ui, "New colour every press", |ui| {
-                widgets::toggle(ui, &mut d.rainbow)
-            });
         }
         SourceKind::Audio => {
             labelled(ui, "Style");
@@ -996,10 +1044,7 @@ pub(crate) fn layer_body(ui: &mut Ui, i: usize, d: &mut LayerDraft, scene: (Rgb,
                 labelled(ui, "Direction");
                 pick(ui, &format!("axis-{i}"), &AXES, &mut d.axis);
             }
-            paint_row(ui, "Colour", &mut d.color, scene);
-            if d.mode == AudioMode::Spectrum {
-                paint_row(ui, "Highs", &mut d.accent, scene);
-            }
+            colours(ui, d, pal);
             paint_row(ui, "Quiet", &mut d.background, scene);
             num(ui, "Sensitivity", &mut d.sensitivity, SENSITIVITY, |v| {
                 format!("{v:.1}x")
@@ -1039,45 +1084,132 @@ pub(crate) fn layer_body(ui: &mut Ui, i: usize, d: &mut LayerDraft, scene: (Rgb,
     );
 }
 
-fn stops_editor(ui: &mut Ui, d: &mut LayerDraft, scene: (Rgb, Rgb)) {
-    labelled(ui, "Colours along the way");
-    let n = d.stops.len();
-    let mut remove = None;
-    for (j, stop) in d.stops.iter_mut().enumerate() {
-        ui.push_id(("stop", j), |ui| {
-            ui.horizontal(|ui| {
-                widgets::caption(ui, format!("Stop {}", j + 1));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if n > 2
-                        && widgets::icon_button(ui, 24.0, false, |p, c, col| {
-                            desk::icon::close(p, c, 16.0, col)
-                        })
-                        .on_hover_text("Remove this colour")
-                        .clicked()
-                    {
-                        remove = Some(j);
-                    }
-                });
-            });
-            paint_row(ui, "Colour", &mut stop.color, scene);
-            num(ui, "Position", &mut stop.at, 0.0..=1.0, pct);
-        });
+/// Where on the gradient each light takes its colour, worded for the layer's kind.
+fn color_by_options(d: &LayerDraft) -> [(ColorBy, &'static str); 4] {
+    let (progress, random, distance, position) = match d.kind {
+        SourceKind::Reactive => (
+            "Changes as it fades",
+            "Random each press",
+            "Centre to edge",
+            "Across the desk",
+        ),
+        SourceKind::Ripple => (
+            "Changes as it spreads",
+            "Random each ring",
+            "Across the ring",
+            "Across the desk",
+        ),
+        SourceKind::Sparkle => (
+            "Changes as it twinkles",
+            "Random each star",
+            "From the middle",
+            "Across the desk",
+        ),
+        SourceKind::Breath => (
+            "Next colour each breath",
+            "Random each breath",
+            "From the middle",
+            "Across the desk",
+        ),
+        _ => (
+            "By loudness",
+            "Random per light",
+            "From the middle",
+            if d.mode == AudioMode::Level {
+                "Across the desk"
+            } else {
+                "Along the bars"
+            },
+        ),
+    };
+    [
+        (ColorBy::Progress, progress),
+        (ColorBy::Random, random),
+        (ColorBy::Position, position),
+        (ColorBy::Distance, distance),
+    ]
+}
+
+/// A layer's colours: its colour picker(s), a new colour every press (key glow and
+/// ripples), or a gradient with a choice of how lights pick from it.
+pub(crate) fn colours(ui: &mut Ui, d: &mut LayerDraft, pal: &mut Palette) {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mode {
+        Picker,
+        Rainbow,
+        Gradient,
     }
-    if let Some(j) = remove
-        && d.stops.len() > 2
-    {
-        d.stops.remove(j);
-    }
-    if d.stops.len() < MAX_STOPS && widgets::ghost(ui, "Add a colour").clicked() {
-        d.stops.push(Stop {
-            at: 0.5,
-            color: Paint::Accent,
+    let rainbow_ok = matches!(d.kind, SourceKind::Ripple | SourceKind::Reactive);
+    let two = d.kind == SourceKind::Audio && d.mode == AudioMode::Spectrum;
+    let mut mode = if d.gradient_on {
+        Mode::Gradient
+    } else if d.rainbow && rainbow_ok {
+        Mode::Rainbow
+    } else {
+        Mode::Picker
+    };
+    ui.horizontal(|ui| {
+        labelled(ui, "Colours");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            if segment(ui, "Gradient", mode == Mode::Gradient, None) {
+                mode = Mode::Gradient;
+            }
+            if rainbow_ok && segment(ui, "Rainbow", mode == Mode::Rainbow, None) {
+                mode = Mode::Rainbow;
+            }
+            let label = if two { "Low to high" } else { "Single" };
+            if segment(ui, label, mode == Mode::Picker, None) {
+                mode = Mode::Picker;
+            }
         });
+    });
+    d.gradient_on = mode == Mode::Gradient;
+    // A gradient wins over rainbow without clearing it, so a file that sets both reads
+    // back unchanged.
+    if rainbow_ok && mode != Mode::Gradient {
+        d.rainbow = mode == Mode::Rainbow;
+    }
+    match mode {
+        Mode::Picker => {
+            let label = match d.kind {
+                SourceKind::Reactive => "Glow",
+                SourceKind::Ripple => "Rings",
+                SourceKind::Sparkle => "Stars",
+                _ if two => "Lows",
+                _ => "Colour",
+            };
+            paint_row(ui, label, &mut d.color, pal.scene);
+            if two {
+                paint_row(ui, "Highs", &mut d.accent, pal.scene);
+            }
+        }
+        Mode::Rainbow => {
+            widgets::caption(
+                ui,
+                if d.kind == SourceKind::Ripple {
+                    "Every ring gets its own colour."
+                } else {
+                    "Every press gets its own colour."
+                },
+            );
+        }
+        Mode::Gradient => {
+            gradient_ui::editor(ui, &mut d.stops, pal);
+            labelled(ui, "Colour by");
+            let options = color_by_options(d);
+            pick(ui, &format!("by-{:?}", ui.id()), &options, &mut d.color_by);
+        }
     }
 }
 
 /// Primary / Accent / Fixed choice, with a colour well for Fixed.
-fn paint_row(ui: &mut Ui, label: &str, paint: &mut Paint, (primary, accent): (Rgb, Rgb)) {
+pub(crate) fn paint_row(
+    ui: &mut Ui,
+    label: &str,
+    paint: &mut Paint,
+    (primary, accent): (Rgb, Rgb),
+) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(label).font(desk::regular(13.0)).color(TEXT));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1216,7 +1348,7 @@ mod tests {
                 scroll: g.wild(),
                 shape: g.pick(&[Shape::Linear, Shape::Radial, Shape::Angular]),
                 wrap: g.pick(&[Wrap::Repeat, Wrap::Mirror, Wrap::Clamp]),
-                stops: (0..g.next() % 12)
+                stops: (0..g.next() % 20)
                     .map(|_| Stop {
                         at: g.wild(),
                         color: g.paint(),
@@ -1231,6 +1363,13 @@ mod tests {
                 rain: g.wild(),
                 radius: g.wild(),
                 rainbow: g.next().is_multiple_of(2),
+                gradient_on: g.next().is_multiple_of(2),
+                color_by: g.pick(&[
+                    ColorBy::Progress,
+                    ColorBy::Distance,
+                    ColorBy::Random,
+                    ColorBy::Position,
+                ]),
                 mode: g.pick(&[AudioMode::Level, AudioMode::Bars, AudioMode::Spectrum]),
                 axis: g.pick(&[Axis::X, Axis::Y, Axis::Radius]),
                 sensitivity: g.wild(),
@@ -1266,6 +1405,45 @@ mod tests {
             assert_eq!(again.to_def(), def);
             assert_eq!(Draft::from_def(&again.to_def()), again);
         }
+    }
+
+    #[test]
+    fn gradient_fills_survive_the_editor() {
+        for kind in [
+            SourceKind::Breath,
+            SourceKind::Sparkle,
+            SourceKind::Ripple,
+            SourceKind::Reactive,
+            SourceKind::Audio,
+        ] {
+            let draft = LayerDraft {
+                kind,
+                gradient_on: true,
+                rainbow: true,
+                color_by: ColorBy::Random,
+                stops: crate::gradient_ui::preset("Rainbow"),
+                ..LayerDraft::default()
+            };
+            let layer = draft.to_layer();
+            let fill = layer.source.fill().expect("fill kept");
+            assert_eq!(
+                (fill.stops.len(), fill.by),
+                (7, ColorBy::Random),
+                "{kind:?}"
+            );
+            let def = EffectDef {
+                layers: vec![layer],
+            };
+            def.validate().unwrap();
+            assert_eq!(def.format_version(), 2);
+            assert_eq!(Draft::from_def(&def).to_def(), def, "{kind:?}");
+        }
+        // Off again: no fill, format 1.
+        let draft = LayerDraft {
+            kind: SourceKind::Reactive,
+            ..LayerDraft::default()
+        };
+        assert!(draft.to_layer().source.fill().is_none());
     }
 
     #[test]

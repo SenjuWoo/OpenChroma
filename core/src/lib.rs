@@ -547,7 +547,59 @@ pub struct Config {
     /// turned off by OpenChroma. On by default.
     #[serde(skip_serializing_if = "is_true")]
     pub asus_board_switch: bool,
+    /// Gradients the user saved by name, offered wherever a gradient is edited.
+    /// Global across profiles, like device names.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gradients: Vec<SavedGradient>,
 }
+
+/// Saves `stops` under `name` in `list`, replacing a gradient of the same name (case
+/// ignored). Returns an error the user can act on.
+pub fn save_gradient(
+    list: &mut Vec<SavedGradient>,
+    name: &str,
+    stops: &[effect::Stop],
+) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Give the gradient a name".into());
+    }
+    if name.chars().count() > MAX_GRADIENT_NAME {
+        return Err(format!("Keep names under {MAX_GRADIENT_NAME} characters"));
+    }
+    if name.chars().any(char::is_control) {
+        return Err("Names can't contain line breaks or tabs".into());
+    }
+    effect::check_stops(stops)?;
+    let saved = SavedGradient {
+        name: name.to_string(),
+        stops: stops.to_vec(),
+    };
+    if let Some(g) = list.iter_mut().find(|g| g.name.eq_ignore_ascii_case(name)) {
+        *g = saved;
+        return Ok(());
+    }
+    if list.len() >= MAX_SAVED_GRADIENTS {
+        return Err(format!(
+            "You can keep {MAX_SAVED_GRADIENTS} gradients; delete one first"
+        ));
+    }
+    list.push(saved);
+    Ok(())
+}
+
+/// A named gradient the user saved from the gradient editor.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedGradient {
+    pub name: String,
+    pub stops: Vec<effect::Stop>,
+}
+
+/// Most gradients a user can save.
+pub const MAX_SAVED_GRADIENTS: usize = 48;
+/// Longest gradient name, in characters.
+pub const MAX_GRADIENT_NAME: usize = 32;
 
 fn is_true(v: &bool) -> bool {
     *v
@@ -567,6 +619,7 @@ impl Default for Config {
             experimental_devices: false,
             power_saver: false,
             asus_board_switch: true,
+            gradients: Vec::new(),
         }
     }
 }
@@ -629,6 +682,29 @@ impl Config {
             check_device_name(name)?;
         }
         Ok(())
+    }
+
+    /// Checks the user's saved gradients (as loaded from disk).
+    pub fn validate_gradients(&self) -> Result<(), String> {
+        if self.gradients.len() > MAX_SAVED_GRADIENTS {
+            return Err("Too many saved gradients".into());
+        }
+        for g in &self.gradients {
+            if g.name.trim().is_empty()
+                || g.name.chars().count() > MAX_GRADIENT_NAME
+                || g.name.chars().any(char::is_control)
+            {
+                return Err("A saved gradient has an invalid name".into());
+            }
+            effect::check_stops(&g.stops)
+                .map_err(|e| format!("Saved gradient \"{}\": {e}", g.name))?;
+        }
+        Ok(())
+    }
+
+    /// Saves `stops` under `name` (see [`save_gradient`]).
+    pub fn save_gradient(&mut self, name: &str, stops: &[effect::Stop]) -> Result<(), String> {
+        save_gradient(&mut self.gradients, name, stops)
     }
 
     /// The live control message for the engine.
@@ -1009,6 +1085,45 @@ mod color_order_tests {
         assert!(json.contains(r#""asus_board_switch":false"#), "{json}");
         let back: Config = serde_json::from_str(&json).unwrap();
         assert!(!back.asus_board_switch);
+    }
+
+    #[test]
+    fn saved_gradients_replace_by_name_and_are_checked() {
+        use effect::{Paint, Stop};
+        let stops = |n: usize| -> Vec<Stop> {
+            (0..n)
+                .map(|i| Stop {
+                    at: i as f32 / n.max(2) as f32,
+                    color: Paint::Rgb([i as u8, 0, 0]),
+                })
+                .collect()
+        };
+        let mut cfg = Config::default();
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("gradients"));
+        cfg.save_gradient("  Lava ", &stops(3)).unwrap();
+        cfg.save_gradient("lava", &stops(4)).unwrap();
+        assert_eq!(cfg.gradients.len(), 1, "same name replaces");
+        assert_eq!(cfg.gradients[0].stops.len(), 4);
+        assert!(cfg.save_gradient("", &stops(2)).is_err());
+        assert!(cfg.save_gradient("x", &stops(1)).is_err());
+        assert!(cfg.save_gradient(&"n".repeat(33), &stops(2)).is_err());
+        assert!(cfg.save_gradient("a\tb", &stops(2)).is_err());
+        for i in 1..MAX_SAVED_GRADIENTS {
+            cfg.save_gradient(&format!("g{i}"), &stops(2)).unwrap();
+        }
+        assert!(cfg.save_gradient("one more", &stops(2)).is_err());
+        cfg.save_gradient("G1", &stops(5)).unwrap();
+        cfg.validate_gradients().unwrap();
+        let back: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(back.gradients, cfg.gradients);
+        cfg.gradients[0].stops.truncate(1);
+        assert!(cfg.validate_gradients().is_err());
+        cfg.gradients.clear();
+        cfg.gradients.push(SavedGradient {
+            name: "\u{7}".into(),
+            stops: stops(2),
+        });
+        assert!(cfg.validate_gradients().is_err());
     }
 
     #[test]
