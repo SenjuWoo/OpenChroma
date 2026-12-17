@@ -21,7 +21,7 @@ pub const MAX_UPDATED: usize = 32;
 pub const MAX_SUBMIT_URL_SETTING: usize = 1000;
 pub const NEWER_INDEX: &str = "This library needs a newer OpenChroma";
 
-/// Where the index lives: an `https://` address or a folder on the test hardware. Item paths are
+/// Where the index lives: an `https://` address or a folder on this PC. Item paths are
 /// resolved under `base` only.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Location {
@@ -53,11 +53,11 @@ impl Location {
             return Err("Only secure https:// library addresses are accepted".into());
         }
         if text.contains("://") || has_scheme(text) {
-            return Err("Use an https:// address or a folder on the test hardware".into());
+            return Err("Use an https:// address or a folder on this PC".into());
         }
         let path = Path::new(text);
         if !path.is_absolute() {
-            return Err("Use an https:// address or the full path of a folder on the test hardware".into());
+            return Err("Use an https:// address or the full path of a folder on this PC".into());
         }
         let is_file = path
             .extension()

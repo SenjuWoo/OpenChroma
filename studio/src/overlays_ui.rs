@@ -104,13 +104,8 @@ impl Studio {
                 .map(LayerDraft::from_layer)
                 .collect();
             self.overlays.synced = self.cfg.scene.overlays.clone();
-            if self
-                .overlays
-                .selected
-                .is_some_and(|s| s >= self.overlays.drafts.len())
-            {
-                self.overlays.selected = None;
-            }
+            // Changed outside this card (profile switch, reset, fold): nothing expanded.
+            self.overlays.selected = None;
         }
         let before = self.overlays.drafts.clone();
         let base_len = self.base_len();
@@ -193,13 +188,23 @@ impl Studio {
             if !drafts.is_empty() {
                 if effect == Effect::Off {
                     widgets::caption(ui, "Off keeps every light off, these layers too.");
-                } else if base_len + drafts.len() <= MAX_LAYERS
-                    && widgets::ghost(ui, "Make it one custom effect")
-                        .on_hover_text(
-                            "Combine the effect and these layers into one effect you can \
-                             edit, save to your library and share",
-                        )
-                        .clicked()
+                } else if base_len == 0 {
+                    // A custom effect with no layers: nothing to fold into.
+                } else if base_len + drafts.len() > MAX_LAYERS {
+                    widgets::caption(
+                        ui,
+                        format!(
+                            "To fold this into one effect, use at most {MAX_LAYERS} layers \
+                             together ({} now).",
+                            base_len + drafts.len()
+                        ),
+                    );
+                } else if widgets::ghost(ui, "Make it one custom effect")
+                    .on_hover_text(
+                        "Combine the effect and these layers into one effect you can \
+                         edit, save to your library and share",
+                    )
+                    .clicked()
                 {
                     bake = true;
                 }
@@ -256,5 +261,34 @@ impl Studio {
         self.overlays.selected = None;
         self.changed();
         self.show_editor();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chroma_core::Scene;
+
+    #[test]
+    fn every_preset_is_a_valid_layer_and_four_fill_the_stack() {
+        let layers: Vec<Layer> = presets().iter().map(|(_, d)| d.to_layer()).collect();
+        for (layer, (label, _)) in layers.iter().zip(presets()) {
+            assert!(layer.validate().is_ok(), "{label}");
+            assert_ne!(
+                layer.blend,
+                Blend::Normal,
+                "{label} must not hide the effect"
+            );
+        }
+        let mut def = builtin(Effect::Solid).unwrap();
+        def.layers = vec![def.layers[0].clone(); MAX_LAYERS];
+        let scene = Scene {
+            effect: Effect::Custom,
+            custom: Some(def),
+            overlays: layers.into_iter().take(MAX_OVERLAYS).collect(),
+            ..Scene::default()
+        };
+        assert!(scene.validate().is_ok());
+        assert!(scene.program().needs().keys);
     }
 }

@@ -499,7 +499,8 @@ impl Override {
     }
 
     /// The scene and switch the engine renders: layout and per-device settings from
-    /// the user, effect, colours and speed from `look`, brightness times `dim`.
+    /// the user; effect, colours, speed and on-top layers from `look`; brightness
+    /// times `dim`.
     pub fn compose(&self, scene: &Scene, enabled: bool) -> (Scene, bool) {
         let mut out = scene.clone();
         if let Some(look) = &self.look {
@@ -512,6 +513,7 @@ impl Override {
             out.display = look.display;
             out.custom = look.custom.clone();
             out.custom_name = look.custom_name.clone();
+            out.overlays = look.overlays.clone();
         }
         if let Some(dim) = self.dim.filter(|d| d.is_finite()) {
             out.brightness = (out.brightness * dim.clamp(0.0, 1.0)).clamp(0.0, 1.0);

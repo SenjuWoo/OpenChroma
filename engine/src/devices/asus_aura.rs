@@ -110,16 +110,17 @@ pub static STRIX_B850_F: AuraLayout = AuraLayout {
     },
     // Read from this board's config table (firmware AULA3-AR32-0309): two mainboard
     // LEDs, a 12 V header count (4) larger than the LED total, so no 12 V headers, and
-    // three ARGB channels. Matches ASUS's spec sheet (3 ARGB Gen 2 headers, no 12 V
-    // RGB header). The reference plugin's "2 + 2 headers" override is not applied.
+    // three ARGB channels. Used only when the firmware string does not match the
+    // override below (which adds the two 12 V header LEDs).
     fallback: Topology {
         onboard: 2,
         rgb_headers: 0,
         argb_channels: 3,
     },
-    // The SignalRGB reference plugin drives this board as 2 onboard LEDs plus 2 12 V
-    // RGB header LEDs on the mainboard channel. Sending 2 extra colours is harmless
-    // when nothing is plugged in, and lights 12 V fans when something is.
+    // The SignalRGB reference plugin's board table drives this board as 2 onboard LEDs
+    // plus 2 12 V RGB header LEDs on the mainboard channel. Applied since 0.3.1 while
+    // the maintainer's fans stayed dark. Not confirmed on hardware: if the board has no
+    // 12 V header, the controller receives 2 colours it does not show.
     overrides: &[AuraOverride {
         firmware: "AULA3-AR32-03",
         topology: Topology {
@@ -767,7 +768,10 @@ mod tests {
             &GEN1_INIT,
             "the verified board sends it first"
         );
-        assert!(io.writes().iter().all(|w| w[1] != 0x3f), "never a commit");
+        assert!(
+            io.writes().iter().all(|w| w[1] != 0x3f && w[1] != 0x3b),
+            "never a commit or save"
+        );
         let mut io = MockIo::new();
         Aura::new(&MAINBOARD).init(&mut io).unwrap();
         assert!(

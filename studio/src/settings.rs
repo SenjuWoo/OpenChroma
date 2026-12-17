@@ -497,7 +497,7 @@ impl Studio {
             }
             if widgets::soft(ui, "Reset this profile's look")
                 .on_hover_text(
-                    "Effect, colours, brightness and speed back to the defaults. Your layout, devices and painted lights stay.",
+                    "Effect, colours, brightness, speed and on-top layers back to the defaults. Your layout, devices and painted lights stay.",
                 )
                 .clicked()
             {
@@ -632,8 +632,8 @@ impl Studio {
     }
 }
 
-/// Effect, colours, brightness and speed back to the defaults; layout, per-device
-/// settings and painted lights stay (ADR-025 "reset this profile's effect").
+/// Effect, colours, brightness, speed and on-top layers back to the defaults; layout,
+/// per-device settings and painted lights stay (ADR-025 "reset this profile's effect").
 pub fn reset_look(scene: &mut chroma_core::Scene) {
     let d = chroma_core::Scene::default();
     scene.effect = d.effect;
@@ -644,6 +644,7 @@ pub fn reset_look(scene: &mut chroma_core::Scene) {
     scene.smoothing_ms = d.smoothing_ms;
     scene.custom = None;
     scene.custom_name.clear();
+    scene.overlays.clear();
 }
 
 /// `settings.<unix seconds>.bak.json`, so a second reset never overwrites the first copy.
@@ -664,7 +665,14 @@ mod tests {
         let mut dev = chroma_core::DeviceSettings::default();
         dev.led_colors.insert(3, [1, 2, 3]);
         scene.devices.insert("d".into(), dev);
+        scene.overlays = chroma_core::effect::builtin(chroma_core::Effect::Starlight)
+            .unwrap()
+            .layers;
         super::reset_look(&mut scene);
+        assert!(
+            scene.overlays.is_empty(),
+            "on-top layers are part of the look"
+        );
         let d = chroma_core::Scene::default();
         assert_eq!((scene.effect, scene.brightness), (d.effect, d.brightness));
         assert!(scene.placements.contains_key("d/p"));

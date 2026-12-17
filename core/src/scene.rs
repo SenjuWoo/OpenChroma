@@ -482,19 +482,35 @@ mod tests {
             .insert("kb/keys".into(), Placement::default());
         user.devices.insert("kb".into(), DeviceSettings::default());
         user.brightness = 0.8;
+        user.overlays = vec![solid([9, 9, 9], effect::Blend::Add)];
+        let ripple = effect::builtin(Effect::Ripple)
+            .unwrap()
+            .layers
+            .into_iter()
+            .find(|l| matches!(l.source, effect::Source::Ripple { .. }))
+            .unwrap();
         let look = Scene {
             effect: Effect::Spectrum,
             brightness: 0.5,
+            overlays: vec![ripple],
             ..Scene::default()
         };
         let o = crate::Override {
-            look: Some(look),
+            look: Some(look.clone()),
             dim: Some(0.5),
             ..Default::default()
         };
         let (s, on) = o.compose(&user, true);
         assert!(on);
         assert_eq!(s.effect, Effect::Spectrum);
+        assert_eq!(
+            s.overlays, look.overlays,
+            "the look's on-top layers, not the user's"
+        );
+        assert!(
+            s.program().needs().keys,
+            "an on-top ripple in a look starts key input"
+        );
         assert_eq!(s.placements, user.placements);
         assert_eq!(s.devices, user.devices);
         assert!((s.brightness - 0.25).abs() < 1e-6);

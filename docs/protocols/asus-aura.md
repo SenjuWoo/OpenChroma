@@ -35,10 +35,13 @@ headers, 3 ARGB channels. The table rows at 0x06/0x0C/0x12 hold 0x78 = 120, whic
 the per-channel LED limit and matches the 120 LED clamp.
 
 The reference plugin carries a board-name override for this board claiming 2 onboard LEDs +
-2 12 V headers. ASUS's specification for the ROG STRIX B850-F GAMING WIFI lists 3 Addressable
-Gen 2 headers and no 12 V RGB header, which agrees with the table, so the override is not
-applied. Per-board overrides exist as a hook (`AuraLayout.overrides`, matched on the firmware
-string prefix) and are empty.
+2 12 V headers. Since 0.3.1 OpenChroma applies the same topology through
+`AuraLayout.overrides` (matched on the firmware prefix `AULA3-AR32-03`), so the mainboard
+channel carries 4 colours (2 onboard, then parts `rgb1` and `rgb2`) and the board totals
+184 LEDs with 60-LED ARGB defaults. ASUS's specification lists 3 Addressable Gen 2 headers;
+whether a 12 V header is wired is not confirmed on hardware. If it is not, the controller
+receives 2 colours it does not show. The table above stays the record of what the board
+reports; the override replaces its topology.
 
 ## Channels
 
@@ -59,7 +62,7 @@ numbering is right. **Verify in bring-up**: if the onboard LEDs do not follow th
 
 - Optional `EC 52 53 00 01` (both reference implementations send it before direct mode;
   OpenRGB names it "Gen1"; meaning and persistence not established). Behind
-  `AuraLayout.gen1_init`. On for the ROG STRIX B850-F since 0.3.0: its Gen 2 ARGB headers
+  `AuraLayout.gen1_init`. On for the ROG STRIX B850-F since 0.3.1: its Gen 2 ARGB headers
   stayed dark with direct frames alone. Off for experimental boards.
 - `EC 35 <effect channel> 00 00 FF` for the mainboard and for every ARGB channel whose strip
   length is above 0. 0xFF is the direct effect; the 4th byte (0) means "not a shutdown
@@ -81,7 +84,7 @@ length. `min_interval` 16 ms.
 | part key | content | LEDs |
 |---|---|---|
 | `onboard` | onboard LEDs (omitted when the table reports none) | table |
-| `rgb1`..`rgbN` | 12 V headers, one LED each (none on this board) | 1 |
-| `argb1`..`argbN` | ARGB headers, adjustable, vertical strip | `DeviceSettings.strip_lengths["argbK"]`, default 0, clamped to 120 |
+| `rgb1`..`rgbN` | 12 V headers, one LED each (2 on this board, from the override) | 1 |
+| `argb1`..`argbN` | ARGB headers, adjustable; a strip, or fan rings from the header's chain | the chain's LED total, else `DeviceSettings.strip_lengths["argbK"]`, default 60, clamped to 120 |
 
 A zero-length ARGB part stays in the inventory with no points.

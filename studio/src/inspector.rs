@@ -28,7 +28,7 @@ fn describe(effect: Effect) -> &'static str {
         Effect::Starlight => "Stars twinkle on and off across every LED.",
         Effect::Ripple => "Rings spread from every key you press, with soft rain while idle.",
         Effect::Reactive => "Every key you press lights up and fades out.",
-        Effect::Music => "Lights dance to whatever is playing on the test hardware.",
+        Effect::Music => "Lights dance to whatever is playing on this PC.",
         Effect::Custom => "Your own layered effect.",
     }
 }

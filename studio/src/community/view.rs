@@ -156,7 +156,7 @@ impl Studio {
                     widgets::caption(
                         ui,
                         format!(
-                            "From the folder \u{201c}{short}\u{201d} on the test hardware, so nothing goes over the network."
+                            "From the folder \u{201c}{short}\u{201d} on this PC, so nothing goes over the network."
                         ),
                     )
                     .on_hover_text(full);
