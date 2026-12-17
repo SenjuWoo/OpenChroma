@@ -1,129 +1,159 @@
-# OpenChroma
+<div align="center">
 
-One small, fast lighting app for Windows. It covers Razer, ASUS ROG / Aura, Logitech, RGB memory, ARGB fans and strips, and any HID LampArray device, and replaces the lighting parts of Razer Synapse, Armoury Crate, SignalRGB and G HUB.
+![OpenChroma: a glowing gradient ring logo next to the tagline 'One small RGB app for every light on your desk: Razer, ASUS ROG, Logitech, RGB memory and ARGB fans. Every feature free. No accounts. No telemetry.'](docs/presentation/hero.png)
 
-- Every feature is free.
-- There are no accounts and no telemetry.
-- It makes no network connections unless you turn on the community library yourself.
+[![CI](https://github.com/SenjuWoo/OpenChroma/actions/workflows/ci.yml/badge.svg)](https://github.com/SenjuWoo/OpenChroma/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/SenjuWoo/OpenChroma?label=release&color=40d6c1&labelColor=111520)](https://github.com/SenjuWoo/OpenChroma/releases/latest)
+![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-897df1?labelColor=111520)
+![Price](https://img.shields.io/badge/price-free%2C%20every%20feature-40d6c1?labelColor=111520)
+[![Rust](https://img.shields.io/badge/rust-1.88%2B-f47e79?labelColor=111520)](Cargo.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-897df1?labelColor=111520)](LICENSE)
 
-![OpenChroma studio](docs/screenshots/overview.png)
+**[Download](https://github.com/SenjuWoo/OpenChroma/releases/latest)** · **[Why](#why-openchroma)** · **[Features](#what-you-get)** · **[Devices](#supported-devices)** · **[Privacy](#privacy)** · **[Changelog](CHANGELOG.md)**
+
+</div>
+
+OpenChroma runs every light on your desk from one place: Razer, ASUS ROG / Aura, Logitech, RGB memory, ARGB fans and strips, and any Windows Dynamic Lighting (LampArray) device. It replaces the lighting side of Razer Synapse, Armoury Crate, SignalRGB and G HUB with one 5 MB download that sits at about 0.1 % CPU.
+
+## Why OpenChroma
+
+| If this sounds familiar | OpenChroma |
+|---|---|
+| Synapse, Armoury Crate, G HUB and SignalRGB all running at once, each with its own services, updater and tray icon, and all fighting over the same lights | **One app for every brand.** The conflict finder shows which vendor apps are grabbing your devices and closes them with one click. |
+| Armoury Crate is slow, buggy and heavy | **A 13 MB engine at about 0.1 % CPU.** Every device has its own thread, so one stuck device can't freeze the rest. |
+| SignalRGB puts the good effects behind a subscription | **Every feature is free.** That covers the layered effect editor, gradients, per-device effects, screen and music sync, and the community library. |
+| Screen sampling locks up and only a reboot fixes it | **Screen and music capture run in their own small helpers.** If one hangs (driver reset, HDR or fullscreen switch), the engine replaces it within seconds. |
+| Effects stop at the edge of each device | **One desk canvas.** Lay your devices out the way they sit on your desk, and a wave or a key ripple flows across all of them. |
+| Accounts, telemetry, a cloud login just to change a colour | **No account, no telemetry, no update checks.** The engine contains no network code at all. |
+
+![The OpenChroma studio: a desk canvas with speakers, a light strip, a keyboard, a mouse and a motherboard glowing in teal and purple Aurora, with the effect gallery on the right](docs/presentation/desk.png)
+
+<p align="center">
+  <img src="docs/presentation/gradient-ripples.webp" alt="Animation: Synthwave-gradient key ripples spreading across the keyboard, speakers, strips and mouse over a teal and purple Aurora" width="860"><br>
+  <sub>Gradient key ripples on top of Aurora, playing across every device at once (demo mode)</sub>
+</p>
 
 ## What you get
 
-- **One desk canvas.** Every light you own sits on one 2D canvas. Drag devices to where they sit on your desk, scroll to resize, and press R to rotate. Effects flow across the whole desk, not device by device.
-- **Effects:**
-  - Solid, Breathing, Wave, Spectrum and Aurora.
-  - Starlight: stars twinkle on and off.
-  - Ripple: rings spread from each key you press.
-  - Reactive keys: pressed keys glow and fade.
-  - Music: lights react to whatever your PC is playing.
-  - Screen ambience and Off.
+- **Effects:** Solid, Breathing, Wave, Spectrum, Aurora, Starlight, Ripple, Reactive keys, Music, Screen ambience and Off. Each has its own colours, brightness, speed and options.
+- **Gradients for key presses and more.** Key glow, ripples, starlight, breathing and music can take their colours from a gradient:
+  - **Build your own on a bar with markers.** Click to add a colour, drag to move it, right-click to remove it, up to 16 colours.
+  - **Start from a preset or save your own.** Twelve ready-made gradients include Fire, Ocean, Synthwave and Equalizer, and you can save your own by name.
+  - **Colour by.** Pick how each light takes its colour: changing as a press fades, random each press, across the desk, or from the centre out.
+- **Your own effects.**
+  - Stack up to 8 layers in the layer editor, each with its own blend mode.
+  - Add up to 4 **On top** layers over any effect, such as key ripples over a rainbow or a soft key light under screen ambience.
+  - Share an effect as a short code or a `.ocfx.json` file.
+- **Fans and strips done right.**
+  - Tell it what is on each ARGB header, and fans show as real rings, so effects sweep around them.
+  - Per-header **colour order**, **power limit** and **colour balance** fix fans that show the wrong colour or turn yellow at full brightness.
+- **Per-device control.** Every device can play its own effect, brightness or fixed colour, so the speakers can follow the screen while everything else runs Aurora. **Same colours as** keeps two devices in step.
+- **Lives in the tray.** Close the window and the lights keep running. Profiles switch from the tray, from global shortcuts you record, or per app, for example a game profile that applies while the game is in front.
+- **Automation.** Lights dim or go off when the screen sleeps, the PC locks or you've been idle a while.
 
-  Each effect has its own colours, brightness, speed and options. For example, ripple and reactive can take a new colour on every press, or a gradient.
-- **Gradients for key presses and more.** Key glow, ripples, starlight, breathing and music can take their colours from a gradient instead of one colour: a press can change colour as it fades, each press can pick a random colour from it, or the colour can follow where the key sits. Build your own on a bar with markers (click to add a colour, drag to move, right-click to remove, up to 16), start from 12 ready-made ones such as Fire, Ocean, Synthwave or Equalizer, and save your own by name.
-- **Make your own effects.** The layer editor stacks up to 8 layers.
-  - Each layer has a source: solid, gradient, wave, spectrum, aurora, starlight, ripple, key glow, music or screen.
-  - Each layer has a blend: normal, add, lighten, multiply or screen.
-  - Effects save to your library and export as `.ocfx.json` files. A short share code lets anyone paste an effect in.
-  - The format is documented in [docs/effect-format.md](docs/effect-format.md).
-- **On top layers.** Stack up to 4 layers over any effect: key ripples on a rainbow, starlight on aurora, rainbow key presses on music, or a soft key light so you can still see your keys under screen ambience. They keep playing when you switch effects. Each layer has the full editor controls, and **Make it one custom effect** turns a combo into an effect you can save and share.
-- **Mix effects per device.** Any device can play its own effect with its own colours: speakers on screen ambience, everything else on aurora, keyboard ripples on top of both.
-- **Community library (opt-in, off by default).** Browse and download effects other people shared, or submit your own. Shared effects are CC0. See [What the community library sends](#what-the-community-library-sends).
-- **Fans and strips.** For each ARGB header, tell OpenChroma what is plugged in, in chain order.
-  - Presets cover fans with 8, 9, 12, 16, 18, 20, 24 or 34 LEDs and strips with 10 to 60 LEDs. Any other LED count can be typed in.
-  - Fans show as real rings on the desk, so effects sweep around them.
-  - A header you never set up still drives 60 LEDs, so connected fans light up straight away.
-  - Per header fixes for fans that show the wrong colours:
-    - **Colour order:** for fans that read red, green and blue in another order (blue shows as green, for example).
-    - **Power limit:** for a long chain of fans that sags at full brightness, so light colours turn green or yellow. It dims the header only when a colour would draw too much.
-    - **Colour balance:** for fans that tint differently from your others.
-  - **Same colours as:** a header can show exactly the colours of another light, such as the board logo.
-- **Per-device control.** Turn a device on or off, give it its own brightness, a fixed colour or its own effect, and set the length of each header. **Colour balance** corrects LEDs that look too green or too pink, and **Same colours as** keeps two devices, such as two memory sticks, in step.
-- **Profiles.** Save, rename and switch looks from the top bar or the tray menu.
-- **Tray icon.** Closing the window keeps your lights running. From the tray you can switch profiles, pause automation, start the engine or quit everything.
-- **Automation.**
-  - Dim or turn off the lights when the screen sleeps, the PC locks, or after an idle time.
-  - Per-app looks, such as a profile that applies while a game is in front.
-  - Global shortcuts that you record yourself (they need Ctrl or Alt).
-- **Power saver** for slower PCs. It caps animation at 30 Hz and memory lighting at 15 Hz. Off by default.
-- **Conflict finder.** It shows which vendor apps are fighting over your lights and closes them for this session when you click. A vendor lighting service can also be turned off permanently, with a Restore button. Nothing is uninstalled.
+<table align="center"><tr>
+<td align="center" width="50%"><img src="docs/presentation/gradients.png" alt="Gradient editor: a magenta-to-cyan bar with three markers, the middle one selected with its colour and position, next to the list of ready-made gradients from Fire to Candy" width="100%"><br><sub>The gradient bar and the ready-made gradients</sub></td>
+<td align="center" width="50%"><img src="docs/presentation/device-settings-fans.png" alt="Three 24-LED fans drawn as rings on the desk in a Spectrum sweep, with the ARGB header panel showing fans, colour order and power limit" width="100%"><br><sub>Three fans on one ARGB header, with per-header colour fixes</sub></td>
+</tr><tr>
+<td align="center"><img src="docs/presentation/layer-editor.png" alt="Layer editor with an Aurora layer: draws, colour A and B, blend, opacity, follows and the device filter" width="100%"><br><sub>Layer editor: build an effect out of up to 8 layers</sub></td>
+<td align="center"><img src="docs/presentation/conflicts.png" alt="Other lighting apps panel listing Logitech G HUB, Razer Synapse, ASUS Lighting Service and Windows Dynamic Lighting, each with a close button" width="100%"><br><sub>Conflict finder: closes vendor apps for this session, uninstalls nothing</sub></td>
+</tr><tr>
+<td align="center"><img src="docs/presentation/settings.png" alt="Settings panel: Start with Windows, tray icon, keep lighting on when the window closes, power saver, ASUS board lighting switch, and automation for display off, lock and idle" width="100%"><br><sub>Settings: start with Windows, power saver, automation, per-app profiles</sub></td>
+<td align="center"><img src="docs/presentation/library.png" alt="Effect library with a paste-a-share-code box and saved effects Deep sea stars, Neon pulse and Sunset drift, each with Apply, Copy code and Export" width="100%"><br><sub>Effect library: share codes, files and the opt-in community tab</sub></td>
+</tr></table>
+
+## Get started
+
+1. Download `OpenChroma-<version>-win64.zip` from [Releases](https://github.com/SenjuWoo/OpenChroma/releases/latest) and unzip it anywhere, for example `C:\Program Files\OpenChroma`.
+2. Run **`OpenChroma.exe`**. It starts the lighting engine and the tray icon for you.
+3. Optional: turn on **Settings → Start with Windows**. The engine then starts at sign-in with administrator rights, which RGB memory needs (Windows asks once).
+
+Settings live in a `state` folder next to the program when that folder is writable, otherwise in `%LOCALAPPDATA%\OpenChroma`. With Start with Windows on, keep OpenChroma in a folder only administrators can change, such as `C:\Program Files\OpenChroma`.
 
 ## Supported devices
 
-These have been checked on real hardware:
+Checked on real hardware:
 
 | Device | Connection | Lights |
 |---|---|---|
 | ASUS ROG Strix Scope II NX keyboard | USB HID | 109 keys |
-| ASUS Aura USB controller (motherboard, AULA3) | USB HID | onboard LEDs + 3 ARGB headers (fans and strips, up to 120 LEDs each) |
+| ASUS Aura USB motherboard controller (AULA3) | USB HID | onboard LEDs + 3 ARGB headers, up to 120 LEDs each |
 | Razer Basilisk V3 | USB HID | 11 zones |
 | Logitech G560 speakers | USB HID (HID++ 2.0) | 4 zones |
 | RGB memory with an ENE controller (ASUS Aura DRAM firmware, used by many brands) | SMBus through PawnIO, needs admin | per LED |
-| Any HID LampArray device (the Windows Dynamic Lighting standard) | USB / Bluetooth HID | per lamp |
+| Any HID LampArray device (Windows Dynamic Lighting) | USB / Bluetooth HID | per lamp |
 
-**Experimental devices** are off by default. Turn them on in Settings → Devices. They were built from public protocol notes and have not been tried on real hardware. If one works or misbehaves for you, please open an issue.
-- 45 Razer keyboards, mice and accessories that use the extended-matrix protocol.
-- 4 more ASUS Aura USB mainboard controllers.
-- 6 Logitech HID++ devices with the 0x8070 colour feature.
+**Experimental devices** are off by default (Settings → Devices). They are built from public protocol notes and have not been tried on real hardware. If one works or misbehaves for you, please open an issue. They cover:
+- 45 Razer keyboards, mice and accessories;
+- 4 more ASUS Aura USB boards;
+- 6 Logitech HID++ devices.
 
-Memory lighting needs two things:
-- the free [PawnIO](https://pawnio.eu) driver (`winget install namazso.PawnIO`);
-- the engine running as administrator, which **Start with Windows** sets up.
+<details>
+<summary><b>RGB memory, graphics cards and what OpenChroma never writes</b></summary>
 
-Only AMD chipsets (PIIX4 SMBus) are supported so far. OpenChroma only talks to known ENE controllers. It never touches the memory's SPD, PMIC or temperature sensor addresses.
+- **RGB memory** needs two things:
+  - the free [PawnIO](https://pawnio.eu) driver (`winget install namazso.PawnIO`);
+  - the engine running as administrator, which **Start with Windows** sets up.
 
-Graphics card lighting is not supported. There is no public protocol for those controllers, and guessed writes can change settings that persist or blank the display.
+  Only AMD chipsets (PIIX4 SMBus) are supported so far. OpenChroma only talks to known ENE controllers and never touches the memory's SPD, PMIC or temperature-sensor addresses.
+- **Graphics card lighting** is not supported. There is no public protocol for those controllers, and guessed writes can change settings that persist or blank the display.
+- **Every lighting command is volatile.** OpenChroma never writes to device flash or onboard profiles, so your hardware goes back to its own lighting whenever OpenChroma isn't running.
+- **One exception, on ASUS boards only.** Armoury Crate can leave the board's "RGB LED" setting switched off, which keeps every board light dark for any app.
+  - The engine switches it back on at start, using the same call Armoury Crate uses. That setting is stored in the board.
+  - This hasn't been seen on test hardware yet: there the setting was already on.
+  - OpenChroma never switches it off. **Settings → Turn ASUS board lighting back on** disables this.
+- Each device family's protocol is written up in [`docs/protocols/`](docs/protocols/).
 
-Every lighting command is volatile. OpenChroma never writes to device flash or onboard profiles, so your hardware goes back to its own default lighting whenever OpenChroma isn't running. One exception, on ASUS boards only: Armoury Crate can leave the board's "RGB LED" setting switched off, which keeps every board light dark for any app. The engine switches it back on at start, with the same call Armoury Crate uses when it applies an effect (not yet seen doing so on test hardware). That setting is stored in the board. OpenChroma never switches it off, and **Settings → Turn ASUS board lighting back on** disables this. Each family's protocol is written up in `docs/protocols/`.
+</details>
 
 ## Privacy
 
-- **No telemetry, no accounts, no update checks.** The engine and the tray agent contain no network code. The build gate checks this on every release.
-- **Typing.** Key presses are read only while an effect that uses them is showing (ripple, reactive keys). Only "a key at this position was pressed" reaches the engine. Which key you pressed is never saved or logged.
-- **Music.** Audio is analysed in memory into a few levels. It is never recorded or saved.
-- **Per-app looks.** These compare the name of the program in front with your rules. The name is not logged or saved anywhere else.
+- **No telemetry, no accounts, no update checks.** The engine and the tray agent contain no network code, and the build gate checks this on every release.
+- **Typing.** Key presses are read only while an effect that uses them is showing. Only "a key at this position was pressed" reaches the engine; which key it was is never saved or logged.
+- **Music.** Audio is turned into a few levels in memory. It is never recorded or saved.
+- **Per-app looks** compare the program in front with your rules. Its name isn't logged or saved anywhere.
+- **Community library: off by default.** When you turn it on, the studio sends plain HTTPS GET requests for the library index and for the effects you choose to download. They carry no cookies and no identifiers. Each download is checked against the SHA-256 in the index. **Submit** opens your own browser; the app itself uploads nothing. Shared effects are CC0.
 
-### What the community library sends
+## Lighter than what it replaces
 
-The library is off until you turn it on in Settings → Community. While it is on, the studio sends two kinds of request:
-- HTTPS GET requests for the library index;
-- HTTPS GET requests for the effect files you choose to download.
+Measured with `scripts/measure.ps1` on version 0.4.0, using the release build, the Wave effect at 60 Hz and the studio window closed:
 
-They go to the address shown in Settings, which by default is a public GitHub repository. They carry no cookies, credentials or identifiers, though the host sees your IP address as with any web request. Each download is checked against the size and SHA-256 listed in the index before it is saved.
+| Process | CPU (whole PC) | RAM (working set) |
+|---|---|---|
+| `openchroma-engine` | 0.11 % | 13 MB |
+| screen or music helper (runs only while an effect uses it) | 0.03 % | 12 MB |
+| `openchroma-agent` (tray, measured on 0.3.2) | ~0 % | 11 MB |
 
-"Submit" opens your own browser on the library's submit page with the share code filled in. The app itself uploads nothing.
+A static scene sends only a 2-second keep-alive. **Power saver** (off by default) caps animation at 30 Hz and memory lighting at 15 Hz. Closing the studio window frees all of its memory while the lights keep running.
 
-## How it is built
+## How it works
 
-- **`openchroma-engine.exe`** is a headless engine that drives the devices.
-  - Each device has its own thread, so a stuck device can't freeze the others.
-  - Animated effects run at up to 60 Hz. Static scenes only send a 2-second keep-alive.
-  - Unplugging, plugging in, sleep and resume are all handled automatically.
-- **`openchroma-agent.exe`** is the tray icon. It handles shortcuts, automation and key presses for key effects. It runs as a normal user with about 2 MB of private memory.
-- **Helpers.** Screen sampling and music analysis each run in their own small process, and only while an effect needs them. If one hangs (driver reset, HDR or fullscreen switch), the engine replaces it within seconds.
-- **`OpenChroma.exe`** is the studio window. Closing it frees all of its memory while the lights keep running.
+```mermaid
+flowchart LR
+  STUDIO["OpenChroma.exe<br/>studio window"] -->|settings file| ENGINE
+  AGENT["openchroma-agent<br/>tray, shortcuts, automation"] -->|key presses, profile switches| ENGINE
+  ENGINE["openchroma-engine<br/>one thread per device, up to 60 Hz"] --> HID["Razer · ASUS Aura · Logitech · LampArray<br/>USB / Bluetooth HID"]
+  ENGINE --> SMB["RGB memory<br/>SMBus via PawnIO"]
+  ENGINE -.->|only while needed| HELP["screen + music helpers<br/>own process, replaced if they hang"]
+```
 
-Measured on an 8-core desktop with a release build and the studio closed. CPU is a share of the whole machine, as Task Manager shows it.
+Unplugging, plugging in, sleep and resume are handled by the engine. Effects are stacks of declarative layers rendered per LED; the file format is in [docs/effect-format.md](docs/effect-format.md) and the design decisions are in [docs/DECISIONS.md](docs/DECISIONS.md).
 
-| Effect | Engine CPU | Engine RAM | Notes |
-|---|---|---|---|
-| Solid | ~0 % | ~10 MB | |
-| Wave (60 Hz) | 0.06 % | ~10 MB | |
-| Screen ambience (60 fps) | 0.03 % | ~10 MB | capture helper 0.01 % CPU |
-| Aurora with 2 RGB memory sticks | 0.6 % | ~11 MB | memory lighting sits on a slow bus |
-| Starlight with 2 RGB memory sticks | 1.0 % | ~11 MB | power saver lowers this |
+<details>
+<summary><b>Retiring the vendor apps for good</b></summary>
 
-## Install and run
+OpenChroma closes vendor apps for the current session when you ask. For a vendor lighting **service** (ASUS LightingService, Razer Chroma SDK, SignalRGB), the conflict panel also has **Turn off permanently**, and **Restore** puts it back the way it was. Nothing is uninstalled.
 
-1. Unzip `OpenChroma-0.3.0-win64.zip` anywhere you like, for example `C:\Apps\OpenChroma`.
-2. Run `OpenChroma.exe`. It starts the engine and the tray icon for you.
-3. Optional: **Settings → Start with Windows** starts the engine and the tray icon when you sign in. The engine runs with administrator rights (Windows asks once), which memory lighting needs.
+- **Logitech G HUB:** turn off *Start on login* in G HUB's settings, or uninstall it if you don't need its macros or DPI profiles.
+- **Razer Synapse:** in Task Manager → Startup apps, disable *Razer Synapse* and *Razer Central*. Mouse DPI stages stored on the mouse keep working.
+- **SignalRGB:** turn off *Launch on startup*, or uninstall it.
+- **Armoury Crate:** keep it if you use it for fans, power or updates. To stop only its lighting, use **Turn off permanently** on *ASUS Aura lighting*. Don't touch *ArmouryCrateService*.
+- **Windows Dynamic Lighting:** Settings → Personalization → Dynamic Lighting, turn off *Use Dynamic Lighting on my devices*.
 
-Settings are kept in a `state` folder next to the program when that folder is writable, otherwise in `%LOCALAPPDATA%\OpenChroma`.
+</details>
 
-With Start with Windows on, the engine runs as administrator. Put OpenChroma in a folder that only administrators can change, such as `C:\Program Files\OpenChroma`, so that no other program can swap the engine file.
-
-Engine command line (for scripts):
+<details>
+<summary><b>Engine command line</b></summary>
 
 ```
 openchroma-engine --probe            list devices and displays, change nothing
@@ -132,37 +162,25 @@ openchroma-engine --status           print the running engine's status (JSON)
 openchroma-engine --stop             stop a running engine
 ```
 
-## Replacing the vendor apps for good
-
-OpenChroma closes vendor apps for the current session when you ask it to.
-
-For a vendor lighting *service* (ASUS LightingService, Razer Chroma SDK, SignalRGB), the conflict panel also has **Turn off permanently**, and **Restore** puts the service back the way it was.
-
-For the apps themselves:
-
-- **Logitech G HUB:** in G HUB's settings, turn off *Start on login*. You can also uninstall G HUB if you don't need its macros or DPI profiles.
-- **Razer Synapse:** in Task Manager → Startup apps, disable *Razer Synapse* and *Razer Central*. Mouse DPI stages stored on the mouse keep working.
-- **SignalRGB:** turn off *Launch on startup* in its settings, or uninstall it.
-- **Armoury Crate:** keep it if you use it for fans, power or updates. To stop only its lighting, use **Turn off permanently** on *ASUS Aura lighting* in the conflict panel. Don't touch *ArmouryCrateService*.
-- **Windows Dynamic Lighting:** in Settings → Personalization → Dynamic Lighting, turn off *Use Dynamic Lighting on my devices* so that Windows doesn't fight over your devices.
+</details>
 
 ## Build from source
 
-Requires Rust 1.88 or newer (2024 edition) on Windows x64.
+Needs Rust 1.88 or newer (2024 edition) on Windows x64.
 
 ```
 cargo build --release --workspace
 pwsh -File scripts/verify.ps1          # fmt, clippy, tests, no-network check, release build
 pwsh -File scripts/measure.ps1 -Effect wave -Seconds 60
-pwsh -File scripts/package.ps1         # ZIP and SHA-256
+pwsh -File scripts/package.ps1         # release ZIP and SHA-256
 ```
 
-The workspace has four crates:
+Crates:
 - `core`: scene model, effects, IPC and settings.
 - `engine`: device protocols, runtime, and the screen and audio helpers.
-- `agent`: the tray icon and automation.
+- `agent`: tray icon and automation.
 - `studio`: the egui interface and the community client.
 
-## Licence
+## License
 
-MIT. The PawnIO SMBus module embedded for memory lighting is LGPL-2.1; its licence and source note are in `vendor/pawnio-modules/`.
+[MIT](LICENSE). The PawnIO SMBus module embedded for memory lighting is LGPL-2.1; its licence and source note are in [`vendor/pawnio-modules/`](vendor/pawnio-modules/). Razer, ASUS, ROG, Aura, Logitech, Armoury Crate, Synapse, G HUB and SignalRGB are trademarks of their owners; OpenChroma is unofficial and not affiliated with any of them.
