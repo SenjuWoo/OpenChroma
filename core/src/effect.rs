@@ -327,6 +327,16 @@ impl Needs {
     fn any_input(self) -> bool {
         self.clock || self.screen || self.keys || self.audio
     }
+
+    /// What either of two programs reads.
+    pub fn union(self, other: Needs) -> Needs {
+        Needs {
+            clock: self.clock || other.clock,
+            screen: self.screen || other.screen,
+            keys: self.keys || other.keys,
+            audio: self.audio || other.audio,
+        }
+    }
 }
 
 // -------------------------------------------------------------------------------------

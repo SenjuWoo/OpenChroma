@@ -206,6 +206,15 @@ impl Studio {
                 ui,
                 "For slower PCs: lighting updates 30 times a second instead of 60 (memory 15 instead of 25). Fast effects look a little less fluid.",
             );
+            changed |= switch(
+                ui,
+                "Turn ASUS board lighting back on",
+                &mut self.cfg.asus_board_switch,
+            );
+            widgets::caption(
+                ui,
+                "Armoury Crate switches the motherboard's RGB LED setting off when its profile is dark, which keeps the logo and every header dark for any app. When this is on, the engine switches it back on when it starts. The setting is stored in the board and stays on after OpenChroma closes; OpenChroma never switches it off. Takes effect at the next engine start.",
+            );
         });
         if changed {
             self.changed();

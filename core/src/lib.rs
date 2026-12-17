@@ -19,7 +19,7 @@ pub mod scene;
 pub mod storage;
 
 pub use effect::{Audio, EffectDef, Frame, KeyEvent, Led, Needs, Program};
-pub use scene::{Smoother, average, clock_secs, map_point};
+pub use scene::{Programs, Smoother, average, clock_secs, map_point};
 pub use storage::{LoadError, home, load, now_ms, save, set_home, with_settings_lock};
 
 pub type Rgb = [u8; 3];
@@ -193,6 +193,171 @@ pub struct DeviceSettings {
     /// Fans and strips plugged into adjustable parts, keyed by part key, in wire order.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub components: BTreeMap<String, Vec<components::Component>>,
+    /// Red, green and blue gains (0..=1) that match this device's LEDs to the others,
+    /// e.g. memory whose green and red dies outshine its blue.
+    #[serde(skip_serializing_if = "is_neutral_balance")]
+    pub balance: [f32; 3],
+    /// Show the same colours as this device (its key): each part takes the other
+    /// device's place on the canvas, so side-by-side sticks or fans move as one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follow: Option<String>,
+    /// Per part (keyed by part key): show the same colours as another part, given as
+    /// `"<device key>/<part key>"`, e.g. fans on a header matching the board logo.
+    /// Wins over `follow` for that part.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub part_follow: BTreeMap<String, String>,
+    /// Per part (keyed by part key): the order its LEDs read red, green and blue in.
+    /// Fans and strips on ARGB headers differ; a wrong order shows wrong colours.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub color_order: BTreeMap<String, ColorOrder>,
+    /// Per part: red, green and blue gains (0..=1) for fans that tint differently from
+    /// the rest, applied on top of the device's balance.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub part_balance: BTreeMap<String, [f32; 3]>,
+    /// Per part: the most power its LEDs may draw together, as a share (0.1..=1) of all
+    /// of them at full white. A long fan chain sags at full load and blue fades first,
+    /// so mixed colours turn green or yellow; over the limit the part dims as a whole.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub power_limit: BTreeMap<String, f32>,
+    /// This device's own effect instead of the main one (speakers on screen ambience
+    /// while everything else plays aurora). Off still turns everything off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub look: Option<DeviceLook>,
+}
+
+/// The order an LED reads its three colour bytes in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ColorOrder {
+    #[default]
+    Rgb,
+    Grb,
+    Rbg,
+    Brg,
+    Bgr,
+    Gbr,
+}
+
+impl ColorOrder {
+    pub const ALL: [ColorOrder; 6] = [
+        ColorOrder::Rgb,
+        ColorOrder::Grb,
+        ColorOrder::Rbg,
+        ColorOrder::Brg,
+        ColorOrder::Bgr,
+        ColorOrder::Gbr,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ColorOrder::Rgb => "RGB",
+            ColorOrder::Grb => "GRB",
+            ColorOrder::Rbg => "RBG",
+            ColorOrder::Brg => "BRG",
+            ColorOrder::Bgr => "BGR",
+            ColorOrder::Gbr => "GBR",
+        }
+    }
+
+    /// The bytes to send so an LED with this order shows `color`.
+    pub fn encode(self, [r, g, b]: Rgb) -> Rgb {
+        match self {
+            ColorOrder::Rgb => [r, g, b],
+            ColorOrder::Grb => [g, r, b],
+            ColorOrder::Rbg => [r, b, g],
+            ColorOrder::Brg => [b, r, g],
+            ColorOrder::Bgr => [b, g, r],
+            ColorOrder::Gbr => [g, b, r],
+        }
+    }
+}
+
+/// Hardware corrections per part, applied to a wire-order `frame` just before it goes
+/// to the device (the studio shows the colours as meant): colour balance, then the
+/// power limit, then the colour order.
+pub fn apply_part_output(info: &DeviceInfo, settings: &DeviceSettings, frame: &mut [Rgb]) {
+    if settings.color_order.is_empty()
+        && settings.part_balance.is_empty()
+        && settings.power_limit.is_empty()
+    {
+        return;
+    }
+    let mut start = 0;
+    for part in &info.parts {
+        let end = (start + part.points.len()).min(frame.len());
+        let leds = &mut frame[start..end];
+        start = end;
+        if let Some(gains) = settings.part_balance.get(&part.key)
+            && *gains != NEUTRAL_BALANCE
+        {
+            for c in leds.iter_mut() {
+                for i in 0..3 {
+                    c[i] = (f32::from(c[i]) * gains[i].clamp(0.0, 1.0)).round() as u8;
+                }
+            }
+        }
+        if let Some(&limit) = settings.power_limit.get(&part.key)
+            && limit < 1.0
+        {
+            let budget = limit.clamp(0.1, 1.0) * 765.0 * leds.len() as f32;
+            let load: f32 = leds
+                .iter()
+                .map(|c| c.iter().map(|&v| f32::from(v)).sum::<f32>())
+                .sum();
+            if load > budget {
+                let k = budget / load;
+                for c in leds.iter_mut() {
+                    *c = c.map(|v| (f32::from(v) * k).round() as u8);
+                }
+            }
+        }
+        if let Some(&order) = settings.color_order.get(&part.key)
+            && order != ColorOrder::Rgb
+        {
+            for c in leds.iter_mut() {
+                *c = order.encode(*c);
+            }
+        }
+    }
+}
+
+/// An effect that plays on one device only, with its own colours and speed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceLook {
+    pub effect: Effect,
+    pub color: Rgb,
+    pub accent: Rgb,
+    pub speed: f32,
+    /// The layer stack when `effect` is `Custom`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom: Option<EffectDef>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub custom_name: String,
+    /// Keep the main on-top layers (key ripples, a soft key light) over this effect.
+    pub on_top: bool,
+}
+
+impl Default for DeviceLook {
+    fn default() -> Self {
+        let scene = Scene::default();
+        Self {
+            effect: Effect::Screen,
+            color: scene.color,
+            accent: scene.accent,
+            speed: 1.0,
+            custom: None,
+            custom_name: String::new(),
+            on_top: true,
+        }
+    }
+}
+
+/// No colour correction.
+pub const NEUTRAL_BALANCE: [f32; 3] = [1.0; 3];
+
+fn is_neutral_balance(balance: &[f32; 3]) -> bool {
+    *balance == NEUTRAL_BALANCE
 }
 
 impl Default for DeviceSettings {
@@ -205,6 +370,13 @@ impl Default for DeviceSettings {
             screen_regions: BTreeMap::new(),
             led_colors: BTreeMap::new(),
             components: BTreeMap::new(),
+            balance: NEUTRAL_BALANCE,
+            follow: None,
+            part_follow: BTreeMap::new(),
+            color_order: BTreeMap::new(),
+            part_balance: BTreeMap::new(),
+            power_limit: BTreeMap::new(),
+            look: None,
         }
     }
 }
@@ -370,6 +542,15 @@ pub struct Config {
     pub experimental_devices: bool,
     /// Fewer lighting updates for slower PCs (opt-in; full rate by default).
     pub power_saver: bool,
+    /// Turn an ASUS board's "RGB LED" power item back on at engine start when Armoury
+    /// Crate left it off (it keeps every board light dark). Stored in the board; never
+    /// turned off by OpenChroma. On by default.
+    #[serde(skip_serializing_if = "is_true")]
+    pub asus_board_switch: bool,
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
 }
 
 impl Default for Config {
@@ -385,6 +566,7 @@ impl Default for Config {
             device_names: BTreeMap::new(),
             experimental_devices: false,
             power_saver: false,
+            asus_board_switch: true,
         }
     }
 }
@@ -769,4 +951,99 @@ pub struct Status {
     pub audio: AudioStatus,
     pub ram_mb: f32,
     pub uptime_secs: u64,
+}
+
+#[cfg(test)]
+mod color_order_tests {
+    use super::*;
+
+    #[test]
+    fn each_order_puts_the_bytes_where_that_led_reads_them() {
+        let c = [10, 20, 30];
+        assert_eq!(ColorOrder::Rgb.encode(c), [10, 20, 30]);
+        assert_eq!(ColorOrder::Grb.encode(c), [20, 10, 30]);
+        assert_eq!(ColorOrder::Bgr.encode(c), [30, 20, 10]);
+        // An LED reading G,R,B gets red and green back where they belong.
+        let sent = ColorOrder::Grb.encode(c);
+        assert_eq!([sent[1], sent[0], sent[2]], c);
+        let all: std::collections::BTreeSet<Rgb> =
+            ColorOrder::ALL.iter().map(|o| o.encode(c)).collect();
+        assert_eq!(all.len(), 6);
+    }
+
+    #[test]
+    fn only_the_chosen_part_is_reordered() {
+        let part = |key: &str, n| PartInfo {
+            key: key.into(),
+            points: vec![[0.5, 0.5]; n],
+            ..PartInfo::default()
+        };
+        let info = DeviceInfo {
+            parts: vec![part("onboard", 2), part("argb1", 3)],
+            ..DeviceInfo::default()
+        };
+        let mut settings = DeviceSettings::default();
+        settings.color_order.insert("argb1".into(), ColorOrder::Bgr);
+        let mut frame = vec![[1, 2, 3]; 5];
+        apply_part_output(&info, &settings, &mut frame);
+        assert_eq!(frame[..2], [[1, 2, 3]; 2]);
+        assert_eq!(frame[2..], [[3, 2, 1]; 3]);
+        let json = serde_json::to_string(&settings).unwrap();
+        assert!(json.contains(r#""argb1":"bgr""#), "{json}");
+    }
+
+    #[test]
+    fn asus_board_switch_defaults_on_and_is_written_only_when_off() {
+        let cfg: Config = serde_json::from_str("{}").unwrap();
+        assert!(cfg.asus_board_switch);
+        assert!(
+            !serde_json::to_string(&cfg)
+                .unwrap()
+                .contains("asus_board_switch")
+        );
+        let off = Config {
+            asus_board_switch: false,
+            ..Config::default()
+        };
+        let json = serde_json::to_string(&off).unwrap();
+        assert!(json.contains(r#""asus_board_switch":false"#), "{json}");
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert!(!back.asus_board_switch);
+    }
+
+    #[test]
+    fn power_limit_dims_only_heavy_mixes_and_balance_tints_one_part() {
+        let part = |key: &str, n| PartInfo {
+            key: key.into(),
+            points: vec![[0.5, 0.5]; n],
+            ..PartInfo::default()
+        };
+        let info = DeviceInfo {
+            parts: vec![part("argb2", 1), part("argb3", 2)],
+            ..DeviceInfo::default()
+        };
+        let mut settings = DeviceSettings::default();
+        settings.power_limit.insert("argb3".into(), 0.35);
+        // A single primary is a third of full white: under the limit, untouched.
+        let mut blue = vec![[0, 0, 255]; 3];
+        apply_part_output(&info, &settings, &mut blue);
+        assert_eq!(blue, vec![[0, 0, 255]; 3]);
+        // Light blue (64 % of full white) is scaled to the limit; hue is kept.
+        let mut light = vec![[56, 182, 255]; 3];
+        apply_part_output(&info, &settings, &mut light);
+        assert_eq!(light[0], [56, 182, 255], "other parts keep full power");
+        let sum: u32 = light[1].iter().map(|&v| u32::from(v)).sum();
+        assert!((265..=270).contains(&sum), "{:?}", light[1]);
+        assert!(light[1][2] > light[1][1] && light[1][1] > light[1][0]);
+        settings.power_limit.clear();
+        settings
+            .part_balance
+            .insert("argb3".into(), [1.0, 0.5, 1.0]);
+        let mut white = vec![[200, 200, 200]; 3];
+        apply_part_output(&info, &settings, &mut white);
+        assert_eq!(
+            white,
+            vec![[200, 200, 200], [200, 100, 200], [200, 100, 200]]
+        );
+    }
 }

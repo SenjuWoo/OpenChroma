@@ -26,6 +26,7 @@
 //! [`ScanOptions::experimental`] (ADR-024). Verified rows are consulted first and no
 //! experimental row shares a VID:PID with a verified one.
 
+pub mod asus_atk;
 mod asus_aura;
 mod asus_keyboard;
 mod ene_dram;
@@ -1327,6 +1328,124 @@ mod tests {
         device.write(&[[9, 9, 9]; 8]).unwrap();
         assert!(device.write(&[[9, 9, 9]; 7]).is_err());
         assert_eq!(device.min_interval(), Duration::from_millis(16));
+    }
+
+    /// Fan bring-up: holds a fixed pattern on the Aura board through the real driver
+    /// (volatile direct mode only): ARGB header 1 red, 2 green, 3 blue (120 LEDs each),
+    /// onboard and 12 V headers white. Stop the engine first.
+    /// `OC_FAN_TEST_SECS=180 cargo test -p chroma-engine --release -- --ignored live_fan_pattern --nocapture`.
+    #[test]
+    #[ignore = "needs the attached hardware"]
+    fn live_fan_pattern() {
+        let secs: u64 = std::env::var("OC_FAN_TEST_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(30);
+        let candidates = scan(IoMode::Hardware, ScanOptions::default()).expect("scan");
+        let aura = candidates
+            .iter()
+            .find(|c| c.key.starts_with("asus-aura-usb"))
+            .expect("Aura controller");
+        let mut device = aura.open(IoMode::Hardware).expect("open");
+        let mut settings = DeviceSettings::default();
+        for c in 1..=3 {
+            settings.strip_lengths.insert(format!("argb{c}"), 120);
+        }
+        device.configure(&settings);
+        let info = device.info();
+        let mut frame = Vec::new();
+        for part in &info.parts {
+            let color = match part.key.as_str() {
+                "argb1" => [255, 0, 0],
+                "argb2" => [0, 255, 0],
+                "argb3" => [0, 0, 255],
+                _ => [255, 255, 255],
+            };
+            println!("{:<8} {:>3} LEDs {:?}", part.key, part.points.len(), color);
+            frame.extend(std::iter::repeat_n(color, part.points.len()));
+        }
+        device.init().expect("init");
+        let end = std::time::Instant::now() + Duration::from_secs(secs);
+        let mut frames = 0u32;
+        while std::time::Instant::now() < end {
+            device.write(&frame).expect("write");
+            frames += 1;
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        println!("{frames} frames written without error");
+    }
+
+    /// Which fans hang on which ARGB header: lights header 1, 2, 3 in turn in white
+    /// (same in every colour order), everything else dark, 5 s each, four rounds.
+    /// `cargo test -p chroma-engine --release -- --ignored live_header_ident --nocapture`
+    #[test]
+    #[ignore = "needs the attached hardware"]
+    fn live_header_ident() {
+        let candidates = scan(IoMode::Hardware, ScanOptions::default()).expect("scan");
+        let aura = candidates
+            .iter()
+            .find(|c| c.key.starts_with("asus-aura-usb"))
+            .expect("Aura controller");
+        let mut device = aura.open(IoMode::Hardware).expect("open");
+        let mut settings = DeviceSettings::default();
+        for c in 1..=3 {
+            settings.strip_lengths.insert(format!("argb{c}"), 120);
+        }
+        device.configure(&settings);
+        let info = device.info();
+        device.init().expect("init");
+        for round in 0..4 {
+            for lit in 1..=3 {
+                println!("round {} header {lit}", round + 1);
+                let mut frame = Vec::new();
+                for part in &info.parts {
+                    let on = part.key == format!("argb{lit}");
+                    let color = if on { [255, 255, 255] } else { [0, 0, 0] };
+                    frame.extend(std::iter::repeat_n(color, part.points.len()));
+                }
+                let end = std::time::Instant::now() + Duration::from_secs(5);
+                while std::time::Instant::now() < end {
+                    device.write(&frame).expect("write");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    }
+
+    /// Which lights hang on the mainboard channel's slots (onboard LEDs, then the 12 V
+    /// header slots): lights one slot at a time in white, 6 s each, three rounds.
+    /// `cargo test -p chroma-engine --release -- --ignored live_slot_ident --nocapture`
+    #[test]
+    #[ignore = "needs the attached hardware"]
+    fn live_slot_ident() {
+        let candidates = scan(IoMode::Hardware, ScanOptions::default()).expect("scan");
+        let aura = candidates
+            .iter()
+            .find(|c| c.key.starts_with("asus-aura-usb"))
+            .expect("Aura controller");
+        let mut device = aura.open(IoMode::Hardware).expect("open");
+        device.configure(&DeviceSettings::default());
+        let info = device.info();
+        let slots: Vec<String> = info
+            .parts
+            .iter()
+            .filter(|p| !p.key.starts_with("argb"))
+            .flat_map(|p| (0..p.points.len()).map(move |i| format!("{} #{}", p.key, i + 1)))
+            .collect();
+        let total = info.led_count();
+        device.init().expect("init");
+        for round in 0..3 {
+            for (slot, name) in slots.iter().enumerate() {
+                println!("round {} slot {} ({name})", round + 1, slot + 1);
+                let mut frame = vec![[0, 0, 0]; total];
+                frame[slot] = [255, 255, 255];
+                let end = std::time::Instant::now() + Duration::from_secs(6);
+                while std::time::Instant::now() < end {
+                    device.write(&frame).expect("write");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
     }
 
     /// Read-only bring-up check against the attached hardware:

@@ -9,7 +9,7 @@ use crate::{
 };
 use chroma_core::{
     Audio, Config, Control, DeviceInfo, DeviceSettings, DeviceState, DeviceStatus, Effect, Frame,
-    Inventory, KeyEvent, NeedsMsg, Override, Program, Rgb, Scene, Smoother, Status,
+    Inventory, KeyEvent, NeedsMsg, Override, Programs, Rgb, Scene, Smoother, Status,
     bus::{Event, Instance},
     ipc,
 };
@@ -40,7 +40,7 @@ struct Shared {
     start: Instant,
     scene: RwLock<Arc<Scene>>,
     /// The scene's effect resolved once per change; workers only sample it.
-    program: RwLock<Arc<Program>>,
+    program: RwLock<Arc<Programs>>,
     /// Key presses (canvas positions) and music levels, swapped in by the control thread.
     inputs: RwLock<Arc<FrameInputs>>,
     enabled: AtomicBool,
@@ -167,7 +167,8 @@ fn run_worker(
         let tick = Instant::now();
         let generation = shared.generation();
         let scene = shared.scene.read().unwrap().clone();
-        let program = shared.program.read().unwrap().clone();
+        let programs = shared.program.read().unwrap().clone();
+        let program = programs.for_device(&key);
         let extra = shared.inputs.read().unwrap().clone();
         let current = scene.devices.get(&key);
         if current.unwrap_or(&DeviceSettings::default()) != &settings {
@@ -198,7 +199,7 @@ fn run_worker(
         };
         let animated = enabled && settings.enabled && program.animated(&input);
         if enabled {
-            scene.render(&info, &program, &input, &mut frame);
+            scene.render(&info, program, &input, &mut frame);
         } else {
             frame.clear();
             frame.resize(info.led_count(), [0; 3]);
@@ -208,6 +209,7 @@ fn run_worker(
             let dt = tick.duration_since(last_tick).as_secs_f32() * 1000.0;
             smoother.apply(&mut frame, dt, scene.smoothing_ms);
         }
+        chroma_core::apply_part_output(&info, &settings, &mut frame);
         last_tick = tick;
 
         let due = last_write.is_none_or(|t| t.elapsed() >= KEEPALIVE);
@@ -317,19 +319,33 @@ impl Engine {
             Err(Some(why)) => warnings.push(why),
             Err(None) => {}
         }
-        let cfg = chroma_core::load().unwrap_or_else(|error| {
+        let loaded = chroma_core::load();
+        // Unreadable settings must not switch the board on against the user's choice.
+        let board_switch = loaded.as_ref().is_ok_and(|c| c.asus_board_switch);
+        let cfg = loaded.unwrap_or_else(|error| {
             warnings.push(format!(
                 "Settings could not be read ({error}); using defaults"
             ));
             Config::default()
         });
+        if opts.mode == IoMode::Hardware && board_switch {
+            // Armoury Crate can leave the board's RGB power switch off, which keeps the
+            // logo and every header dark for any program. Only ever switched on.
+            match devices::asus_atk::ensure_board_lighting() {
+                Ok(devices::asus_atk::BoardSwitch::TurnedOn) => {
+                    log.write("motherboard RGB LED switch was off; turned it on")
+                }
+                Ok(devices::asus_atk::BoardSwitch::On) => {}
+                Err(why) => log.write(&format!("motherboard RGB LED switch: {why}")),
+            }
+        }
         let mut scene = cfg.scene.clone();
         if let Some(effect) = opts.effect {
             scene.effect = effect;
         }
         let shared = Arc::new(Shared {
             start: Instant::now(),
-            program: RwLock::new(Arc::new(scene.program())),
+            program: RwLock::new(Arc::new(scene.programs())),
             inputs: RwLock::new(Arc::new(FrameInputs::default())),
             scene: RwLock::new(Arc::new(scene)),
             enabled: AtomicBool::new(cfg.enabled),
@@ -364,7 +380,7 @@ impl Engine {
         if let Some(effect) = self.opts.effect {
             scene.effect = effect;
         }
-        *self.shared.program.write().unwrap() = Arc::new(scene.program());
+        *self.shared.program.write().unwrap() = Arc::new(scene.programs());
         *self.shared.scene.write().unwrap() = Arc::new(scene);
         self.shared.enabled.store(enabled, Relaxed);
         self.shared.notify();
@@ -894,6 +910,13 @@ impl Engine {
 /// `--probe`: lists matched devices and runs each read-only probe.
 pub fn probe(mode: IoMode) -> i32 {
     if mode == IoMode::Hardware {
+        match devices::asus_atk::read_board_lighting() {
+            Ok(v) => println!(
+                "motherboard RGB LED switch: {}",
+                if v == 1 { "on" } else { "off" }
+            ),
+            Err(why) => println!("motherboard RGB LED switch: {why}"),
+        }
         match devices::memory_bus() {
             Ok(bus) => println!("memory lighting bus: {bus}"),
             Err(Some(why)) => println!("{why}"),

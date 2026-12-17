@@ -100,6 +100,8 @@ pub struct Studio {
     resend: bool,
     /// Settings could not be opened at start; saving would overwrite a possibly good file.
     read_only: bool,
+    /// While read-only: when to try loading the settings file again.
+    next_reload: Option<Instant>,
     pub status: Option<Status>,
     status_tick: Option<Instant>,
     pub conflicts: Conflicts,
@@ -199,7 +201,7 @@ impl Studio {
                 read_only = true;
                 toast(
                     format!(
-                        "Your settings couldn't be opened ({e}). OpenChroma started with defaults and won't save changes until it is restarted."
+                        "Your settings couldn't be opened ({e}). Your lights keep their current look; OpenChroma keeps trying and won't save changes until the file opens."
                     ),
                     Tone::Warn,
                     14,
@@ -253,6 +255,7 @@ impl Studio {
             engine_alive: false,
             resend: false,
             read_only,
+            next_reload: read_only.then(|| Instant::now() + RELOAD_EVERY),
             status: None,
             status_tick: None,
             conflicts: Conflicts::start(ctx.clone(), demo),
@@ -292,8 +295,44 @@ impl Studio {
         if demo {
             studio.demo_setup(args);
         }
-        studio.send();
+        // Defaults stand in for unreadable settings: they must not replace the look the
+        // engine already shows.
+        if !studio.read_only {
+            studio.send();
+        }
         studio
+    }
+
+    /// Retries an unreadable settings file (locked by another program at start) and
+    /// switches to it once it opens.
+    fn retry_settings(&mut self, now: Instant) {
+        let Some(at) = self.next_reload else {
+            return;
+        };
+        if now < at {
+            self.egui_ctx.request_repaint_after(at - now);
+            return;
+        }
+        match chroma_core::load() {
+            Ok(mut cfg) => {
+                profiles::ensure(&mut cfg);
+                self.revision = self.revision.max(cfg.revision);
+                self.cfg = cfg;
+                self.read_only = false;
+                self.next_reload = None;
+                self.rebuild_inventory();
+                self.send();
+                self.toasts
+                    .retain(|t| !t.text.starts_with("Your settings couldn't be opened"));
+                self.toast("Your settings opened and are saved again", Tone::Info);
+            }
+            Err(chroma_core::LoadError::Unreadable(_)) => {
+                self.next_reload = Some(now + RELOAD_EVERY);
+                self.egui_ctx.request_repaint_after(RELOAD_EVERY);
+            }
+            // A damaged file is not this path's to repair; the next start quarantines it.
+            Err(chroma_core::LoadError::Invalid(_)) => self.next_reload = None,
+        }
     }
 
     /// Demo-only flags for reproducible screenshots:
@@ -740,7 +779,7 @@ impl Studio {
 
     fn poll(&mut self, now: Instant) {
         if self.demo {
-            let screen = self.cfg.enabled && self.cfg.scene.program().needs().screen;
+            let screen = self.cfg.enabled && self.cfg.scene.programs().needs().screen;
             if screen
                 && self
                     .grid_tick
@@ -803,7 +842,7 @@ impl Studio {
     fn render_leds(&mut self, t: f32) {
         self.colors
             .resize_with(self.inventory.devices.len(), Vec::new);
-        let program = self.cfg.scene.program();
+        let programs = self.cfg.scene.programs();
         let frame = chroma_core::Frame {
             grid: &self.grid,
             keys: &self.live_keys,
@@ -811,7 +850,9 @@ impl Studio {
         };
         for (d, out) in self.inventory.devices.iter().zip(self.colors.iter_mut()) {
             if self.cfg.enabled {
-                self.cfg.scene.render(d, &program, &frame, out);
+                self.cfg
+                    .scene
+                    .render(d, programs.for_device(&d.key), &frame, out);
             } else {
                 out.clear();
                 out.resize(d.led_count(), [0; 3]);
@@ -1891,7 +1932,7 @@ impl Studio {
 
     fn schedule_repaint(&mut self, ctx: &egui::Context, now: Instant) {
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        let animated = self.cfg.enabled && !self.cfg.scene.program().is_static();
+        let animated = self.cfg.enabled && !self.cfg.scene.programs().is_static();
         let after = if minimized {
             Duration::from_secs(1)
         } else if animated || self.animating || self.conflicts.closing() {
@@ -1919,6 +1960,9 @@ enum ProfileAction {
     CancelRename,
     Delete,
 }
+
+/// How often an unreadable settings file is tried again.
+const RELOAD_EVERY: Duration = Duration::from_secs(2);
 
 /// How close (in pixels) the pointer must be to an LED to paint it.
 pub const PAINT_REACH: f32 = 16.0;
@@ -2004,9 +2048,10 @@ impl eframe::App for Studio {
         let now = Instant::now();
         let t = effect_time();
         self.animating = false;
+        self.retry_settings(now);
         self.poll_jobs();
         self.poll_agent(ctx);
-        if self.cfg.scene.program().needs().keys {
+        if self.cfg.scene.programs().needs().keys {
             self.live_keys = if self.demo {
                 // Simulated typing on the demo keyboard.
                 crate::inspector::demo_keys(chroma_core::now_ms())

@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.2 - 2026-12-17
+
+### Added
+- **Effect on this device**: any device can play its own effect with its own colours and speed, for example speakers on screen ambience while everything else plays aurora. A switch keeps the on-top layers (key ripples, a soft key light) over it. Off still turns everything off.
+- **Soft key light** on-top preset: a faint white light on the keyboard only, so keys stay readable under dark effects such as screen ambience.
+- **Same colours as** per device: a device can show exactly the same colours as another one, so side-by-side memory sticks or fans change together instead of one trailing the other in a wave.
+- **Same colours as** per fan or strip header: in the device panel under Fans and strips, any header can show the colours of another light, such as the board logo or a memory stick. Its LEDs are drawn inside that light's spot, so fans match the logo instead of showing a slice of a wide gradient.
+- **Colour order** per fan or strip header (RGB, GRB, RBG, BRG, BGR, GBR): fans that show the wrong colours, such as green or orange instead of blue and purple, read their colour bytes in another order. Pick the order that matches the rest. 12 V RGB headers get the same setting in their own section.
+- **Power limit** and **colour balance** per fan or strip header. A long chain of fans on one header can sag at full brightness: blue fades first, so mixed colours such as light blue turn green or yellow. The power limit dims that header only when a colour would draw too much. Single colours stay at full brightness. The header's colour balance matches fans that tint differently from the others.
+- **Colour balance** per device: red, green and blue sliders in the device panel, for LEDs that show colours differently from the rest (memory that looks too green or too pink).
+
+### Changed
+- Memory colour correction is gentler, so mixed colours no longer overshoot (turquoise drifting to green, purple to pink).
+
+### Fixed
+- With the main effect set to Off, a device's own effect (for example screen ambience) no longer keeps screen capture or audio running.
+- **Same colours as** works straight away: before, a device only matched its leader after the leader had been moved on the desk, and not at all when their parts had different names.
+- **ASUS motherboard lights stayed dark** (board logo, fans, AIO pump on the ARGB and 12 V headers) after Armoury Crate had saved a dark profile. Armoury Crate switches the board's "RGB LED" power setting off then, and that blocks every program. The engine now turns that setting back on at start when it is off, with the same call Armoury Crate uses (not yet seen switching it on by itself on test hardware). It never turns it off. This is the one setting OpenChroma stores in hardware; **Settings → Turn ASUS board lighting back on** disables it.
+- A quick tap on a slider now sets it (before, only a press held over a frame or a drag did).
+- The device panel's footer no longer draws the device details over the Reset position button.
+- If the settings file is locked by another program when the studio opens, the studio no longer replaces your lights with the default look. It keeps trying, switches to your settings when the file opens, and saves again.
+
 ## 0.3.1 - 2026-12-16
 
 ### Added

@@ -812,3 +812,25 @@ Known risks against the bars:
 - Elevated parsing: the engine now reads `override`, `input` and `audio` written by
   medium-integrity processes. All are fixed-size or validated like `Control`; a panic in a
   worker still only restarts that worker.
+
+## ADR-027 ASUS board RGB LED switch: the one stored write
+
+Status: accepted (0.3.2). Owner approved setting the item to on, as Armoury Crate does.
+Amends the volatile-only rule of ADR-005 for one item.
+
+Context: Armoury Crate sets the ATK item "RGB LED S0 Switch" (0x13060040) to 0 when its
+saved profile is dark. With it at 0 the Aura controller accepts every packet and nothing
+lights, for any program. Packets were proven identical to Armoury Crate's (ETW USB capture).
+
+Decision:
+1. At hardware start, when `Config.asus_board_switch` is true (default), the engine reads
+   the item through the ASUS `atkexCom.axdata` COM server and, only if it is 0, sets it to 1
+   with the same call Armoury Crate uses (`iAcpiSetItem(id, 1, 1)`).
+2. Never 0, never any other ATK item, never BIOS options through WMI.
+3. COM runs on its own thread with a 10 s timeout; any failure is logged and the engine
+   carries on.
+4. Settings has a switch to turn the behaviour off. The README states the exception.
+
+Evidence: the read path ran on the test board; the 0 -> 1 write path matches Armoury
+Crate's logged call but was not exercised by OpenChroma on hardware.
+

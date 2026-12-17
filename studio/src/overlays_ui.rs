@@ -24,7 +24,7 @@ pub struct OverlayState {
 
 /// Quick-add choices: a label and the layer it adds. Each one blends so that its dark
 /// parts leave the effect underneath visible.
-fn presets() -> [(&'static str, LayerDraft); 6] {
+fn presets() -> [(&'static str, LayerDraft); 7] {
     let base = LayerDraft {
         blend: Blend::Add,
         background: Paint::Rgb([0, 0, 0]),
@@ -87,6 +87,19 @@ fn presets() -> [(&'static str, LayerDraft); 6] {
                 color: Paint::Accent,
                 period: 4.0,
                 opacity: 0.4,
+                ..base.clone()
+            },
+        ),
+        (
+            // A faint white floor on the keyboard so keys stay readable under dark
+            // effects such as screen ambience.
+            "Soft key light",
+            LayerDraft {
+                kind: SourceKind::Solid,
+                color: Paint::Rgb([255, 255, 255]),
+                blend: Blend::Lighten,
+                opacity: 0.18,
+                kinds: vec![chroma_core::Kind::Keyboard],
                 ..base
             },
         ),

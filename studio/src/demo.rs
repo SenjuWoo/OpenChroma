@@ -369,8 +369,10 @@ pub fn status(
 ) -> Status {
     let animated = enabled
         && (scene.effect.animated()
-            || ((scene.effect == Effect::Custom || !scene.overlays.is_empty())
-                && scene.program().needs().clock));
+            || ((scene.effect == Effect::Custom
+                || !scene.overlays.is_empty()
+                || scene.devices.values().any(|d| d.look.is_some()))
+                && scene.programs().needs().clock));
     let devices = inventory
         .devices
         .iter()

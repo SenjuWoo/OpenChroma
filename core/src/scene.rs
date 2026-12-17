@@ -1,10 +1,46 @@
 //! Effect math and per-device frame rendering. Pure functions shared by engine and studio.
 
-use crate::effect::{self, Frame, Led, Program};
+use crate::effect::{self, Frame, Led, Needs, Program};
 use crate::{
-    CANVAS_ASPECT, DeviceInfo, DeviceSettings, Effect, GRID_CELLS, GRID_HEIGHT, GRID_WIDTH, Kind,
-    Placement, Rgb, Scene,
+    CANVAS_ASPECT, DeviceInfo, DeviceLook, DeviceSettings, Effect, GRID_CELLS, GRID_HEIGHT,
+    GRID_WIDTH, Kind, Placement, Rgb, Scene,
 };
+use std::collections::BTreeMap;
+
+/// The main program plus the programs of devices with their own effect. Build once per
+/// scene change; render each device with [`Programs::for_device`].
+#[derive(Clone, Debug)]
+pub struct Programs {
+    pub main: Program,
+    devices: BTreeMap<String, Program>,
+}
+
+impl Programs {
+    /// One program for everything (no device has its own effect).
+    pub fn single(main: Program) -> Self {
+        Self {
+            main,
+            devices: BTreeMap::new(),
+        }
+    }
+
+    pub fn for_device(&self, key: &str) -> &Program {
+        self.devices.get(key).unwrap_or(&self.main)
+    }
+
+    fn all(&self) -> impl Iterator<Item = &Program> {
+        std::iter::once(&self.main).chain(self.devices.values())
+    }
+
+    /// What any device's program reads (screen capture, keys, audio, clock).
+    pub fn needs(&self) -> Needs {
+        self.all().fold(Needs::default(), |n, p| n.union(p.needs()))
+    }
+
+    pub fn is_static(&self) -> bool {
+        self.all().all(Program::is_static)
+    }
+}
 
 impl Default for Scene {
     fn default() -> Self {
@@ -34,6 +70,15 @@ pub fn clock_secs() -> f32 {
 
 fn scale(color: Rgb, k: f32) -> Rgb {
     color.map(|v| (v as f32 * k.clamp(0.0, 1.0)).round() as u8)
+}
+
+/// Per-channel gains for one device (calibration, applied after brightness).
+fn balanced(color: Rgb, gains: [f32; 3]) -> Rgb {
+    let mut out = color;
+    for (c, g) in out.iter_mut().zip(gains) {
+        *c = (f32::from(*c) * g.clamp(0.0, 1.0)).round() as u8;
+    }
+    out
 }
 
 /// Area-weighted average of a screen grid over `region` (`[x0, y0, x1, y1]` fractions).
@@ -87,6 +132,9 @@ pub fn map_point(place: Placement, extent: [f32; 2], [u, v]: [f32; 2]) -> [f32; 
     ]
 }
 
+/// Area a part is squeezed into when it follows a light of another device.
+const FOLLOW_SPOT: [f32; 2] = [0.06, 0.1];
+
 impl Scene {
     pub fn validate(&self) -> Result<(), String> {
         let finite = [self.brightness, self.speed].iter().all(|v| v.is_finite());
@@ -106,7 +154,24 @@ impl Scene {
                 return Err("A device is placed outside the desk".into());
             }
         }
-        for d in self.devices.values() {
+        for (key, d) in &self.devices {
+            if let Some(leader) = &d.follow
+                && leader == key
+            {
+                return Err("A device can't follow itself".into());
+            }
+            if d.follow.as_ref().is_some_and(|l| l.len() > 128) {
+                return Err("A followed device's name is too long".into());
+            }
+            if d.part_follow
+                .iter()
+                .any(|(part, target)| *target == format!("{key}/{part}"))
+            {
+                return Err("A part can't follow itself".into());
+            }
+            if d.part_follow.values().any(|target| target.len() > 200) {
+                return Err("A followed light's name is too long".into());
+            }
             if !(0.0..=1.0).contains(&d.brightness) || d.strip_lengths.values().any(|&n| n > 300) {
                 return Err("Device brightness or strip length is out of range".into());
             }
@@ -116,6 +181,17 @@ impl Scene {
             if bad_region {
                 return Err("A screen region is empty or outside the display".into());
             }
+            if d.part_balance
+                .values()
+                .flatten()
+                .any(|g| !(0.0..=1.0).contains(g))
+                || d.power_limit.values().any(|l| !(0.1..=1.0).contains(l))
+            {
+                return Err("A header's colour balance or power limit is out of range".into());
+            }
+            if d.balance.iter().any(|g| !(0.0..=1.0).contains(g)) {
+                return Err("A device's colour balance is out of range".into());
+            }
             if d.led_colors.len() > 4096 {
                 return Err("Too many painted LEDs".into());
             }
@@ -124,6 +200,17 @@ impl Scene {
             }
             for chain in d.components.values() {
                 crate::components::validate(chain)?;
+            }
+            if let Some(look) = &d.look {
+                if !look.speed.is_finite() || !(0.1..=4.0).contains(&look.speed) {
+                    return Err("A device's own effect speed is out of range".into());
+                }
+                if let Some(custom) = &look.custom {
+                    custom.validate()?;
+                }
+                if look.custom_name.chars().count() > 48 {
+                    return Err("A device's custom effect name is too long".into());
+                }
             }
         }
         if let Some(custom) = &self.custom {
@@ -146,6 +233,44 @@ impl Scene {
         Ok(())
     }
 
+    /// The main program and one per device with its own effect.
+    pub fn programs(&self) -> Programs {
+        // Off turns every light off, so no device effect may keep capture or audio on.
+        let devices = self
+            .devices
+            .iter()
+            .filter(|_| self.effect != Effect::Off)
+            .filter_map(|(key, d)| Some((key.clone(), self.look_program(d.look.as_ref()?))))
+            .collect();
+        Programs {
+            main: self.program(),
+            devices,
+        }
+    }
+
+    /// A device's own effect, with the on-top layers when it keeps them.
+    pub fn look_program(&self, look: &DeviceLook) -> Program {
+        let def = match look.effect {
+            Effect::Off => None,
+            Effect::Custom => look.custom.clone(),
+            e => effect::builtin(e),
+        };
+        def.map_or_else(Program::black, |mut d| {
+            if look.on_top {
+                d.layers.extend(self.overlays.iter().cloned());
+            }
+            Program::new(&d, look.color, look.accent, look.speed)
+        })
+    }
+
+    /// The effect that plays on `device`: its own, else the main one.
+    pub fn effect_on(&self, device: &str) -> Effect {
+        self.devices
+            .get(device)
+            .and_then(|d| d.look.as_ref())
+            .map_or(self.effect, |l| l.effect)
+    }
+
     /// The effect resolved for rendering, colours bound, with the on-top layers drawn
     /// after the effect's own. Build it once per scene change. Off stays fully off.
     pub fn program(&self) -> Program {
@@ -162,6 +287,32 @@ impl Scene {
 
     pub fn placement_key(device: &str, part: &str) -> String {
         format!("{device}/{part}")
+    }
+
+    /// Where a `"<device>/<part>"` follow target sits and how big it is: its saved placement, or its
+    /// starting spot when it is a part of `device` itself. The studio saves the target's
+    /// placement when the user picks a part of another device.
+    ///
+    /// The follower's LEDs are drawn inside the target's area (its size when it is a
+    /// part of the same device, else a fan-sized spot), so a long strip that follows a
+    /// logo shows the logo's colours instead of a wide gradient around it.
+    fn part_place(&self, device: &DeviceInfo, target: &str) -> Option<(Placement, [f32; 2])> {
+        let (dev, part) = target.rsplit_once('/')?;
+        let own = (dev == device.key)
+            .then(|| device.parts.iter().find(|p| p.key == part))
+            .flatten();
+        let place = self.placement(dev, part).or(own.map(|p| p.home))?;
+        Some((place, own.map_or(FOLLOW_SPOT, |p| p.extent)))
+    }
+
+    /// Where a device sits when the part names differ: its first saved part placement.
+    fn first_placement(&self, device: &str) -> Option<Placement> {
+        let prefix = format!("{device}/");
+        self.placements
+            .range(prefix.clone()..)
+            .next()
+            .filter(|(k, _)| k.starts_with(&prefix))
+            .map(|(_, p)| *p)
     }
 
     /// The user's placement of a part, looked up without allocating (render loops).
@@ -214,13 +365,34 @@ impl Scene {
         }
         let gain = self.brightness * settings.map_or(1.0, |s| s.brightness);
         let override_color = settings.and_then(|s| s.color_override);
+        let balance = settings.map_or(crate::NEUTRAL_BALANCE, |s| s.balance);
+        let neutral = balance == crate::NEUTRAL_BALANCE;
+        let screen = settings
+            .and_then(|s| s.look.as_ref())
+            .map_or(self.effect, |l| l.effect)
+            == Effect::Screen;
         let regions = settings
-            .filter(|_| self.effect == Effect::Screen)
+            .filter(|_| screen)
             .map(|s| &s.screen_regions)
             .filter(|r| !r.is_empty());
+        // A follower samples at its leader's place with its leader's sparkle seeds.
+        let leader = settings.and_then(|s| s.follow.as_deref());
+        let seed_key = leader.unwrap_or(&device.key);
         let mut index = 0u32;
         for part in &device.parts {
-            let place = self.placement(&device.key, &part.key).unwrap_or(part.home);
+            let (place, extent) = settings
+                .and_then(|s| s.part_follow.get(&part.key))
+                .and_then(|target| self.part_place(device, target))
+                .unwrap_or_else(|| {
+                    let place = leader
+                        .and_then(|l| {
+                            self.placement(l, &part.key)
+                                .or_else(|| self.first_placement(l))
+                        })
+                        .or_else(|| self.placement(&device.key, &part.key))
+                        .unwrap_or(part.home);
+                    (place, part.extent)
+                });
             let kind = if part.kind == Kind::Generic {
                 device.kind
             } else {
@@ -235,17 +407,22 @@ impl Scene {
                 } else if let Some(&region) = regions.and_then(|r| r.get(&index)) {
                     average(frame.grid, region)
                 } else {
-                    let [x, y] = map_point(place, part.extent, point);
+                    let [x, y] = map_point(place, extent, point);
                     let led = Led {
                         x,
                         y,
-                        seed: effect::led_seed(&device.key, index),
+                        seed: effect::led_seed(seed_key, index),
                         kind,
                         spread: part.spread,
                     };
                     program.sample(&led, frame)
                 };
-                out.push(scale(color, gain));
+                let color = scale(color, gain);
+                out.push(if neutral {
+                    color
+                } else {
+                    balanced(color, balance)
+                });
                 index += 1;
             }
         }
@@ -404,6 +581,272 @@ mod tests {
         scene.devices.get_mut(&dev.key).unwrap().enabled = false;
         scene.render(&dev, &scene.program(), &Frame::at(0.0, 0), &mut out);
         assert_eq!(out, vec![[0; 3]; 2]);
+    }
+
+    #[test]
+    fn a_device_can_play_its_own_effect_with_or_without_on_top_layers() {
+        let dev = device(vec![[0.2, 0.5], [0.8, 0.5]]);
+        let other = DeviceInfo {
+            key: "speaker-1".into(),
+            ..dev.clone()
+        };
+        let mut scene = Scene {
+            effect: Effect::Wave,
+            brightness: 1.0,
+            ..Scene::default()
+        };
+        let look = DeviceLook {
+            effect: Effect::Solid,
+            color: [200, 10, 10],
+            on_top: false,
+            ..DeviceLook::default()
+        };
+        scene.devices.insert(
+            dev.key.clone(),
+            DeviceSettings {
+                look: Some(look),
+                ..Default::default()
+            },
+        );
+        assert!(scene.validate().is_ok());
+        let programs = scene.programs();
+        let frame = Frame::at(2.0, 0);
+        let mut out = Vec::new();
+        scene.render(&dev, programs.for_device(&dev.key), &frame, &mut out);
+        assert_eq!(out, vec![[200, 10, 10]; 2], "its own solid colour");
+        let mut wave = Vec::new();
+        scene.render(&other, programs.for_device(&other.key), &frame, &mut wave);
+        assert_ne!(wave, out, "the others keep the main effect");
+        assert_eq!(scene.effect_on(&dev.key), Effect::Solid);
+        assert_eq!(scene.effect_on(&other.key), Effect::Wave);
+
+        // A screen look makes the whole set read the screen.
+        assert!(!programs.needs().screen);
+        let d = scene.devices.get_mut(&dev.key).unwrap();
+        d.look.as_mut().unwrap().effect = Effect::Screen;
+        assert!(scene.programs().needs().screen);
+
+        // On-top layers join the device's own effect only when it keeps them.
+        let glow = effect::Layer {
+            source: effect::Source::Solid {
+                color: effect::Paint::Rgb([0, 0, 90]),
+            },
+            blend: effect::Blend::Add,
+            opacity: 1.0,
+            drive: None,
+            kinds: Vec::new(),
+        };
+        scene.overlays.push(glow);
+        let d = scene.devices.get_mut(&dev.key).unwrap();
+        d.look = Some(DeviceLook {
+            effect: Effect::Solid,
+            color: [200, 10, 10],
+            on_top: true,
+            ..DeviceLook::default()
+        });
+        scene.render(
+            &dev,
+            scene.programs().for_device(&dev.key),
+            &frame,
+            &mut out,
+        );
+        assert_eq!(out, vec![[200, 10, 100]; 2]);
+
+        // Off still turns every device off.
+        scene.effect = Effect::Off;
+        scene.render(
+            &dev,
+            scene.programs().for_device(&dev.key),
+            &frame,
+            &mut out,
+        );
+        assert_eq!(out, vec![[0; 3]; 2]);
+        // ... and a device's screen look no longer keeps capture running.
+        scene
+            .devices
+            .get_mut(&dev.key)
+            .unwrap()
+            .look
+            .as_mut()
+            .unwrap()
+            .effect = Effect::Screen;
+        assert!(!scene.programs().needs().screen);
+        scene.effect = Effect::Wave;
+        assert!(scene.programs().needs().screen);
+
+        let d = scene.devices.get_mut(&dev.key).unwrap();
+        d.look.as_mut().unwrap().speed = 9.0;
+        assert!(scene.validate().is_err());
+    }
+
+    #[test]
+    fn a_device_can_show_the_same_colours_as_another() {
+        let leader = device(vec![[0.0, 0.0], [1.0, 1.0]]);
+        let follower = DeviceInfo {
+            key: "speaker-1".into(),
+            ..leader.clone()
+        };
+        let mut scene = Scene {
+            effect: Effect::Wave,
+            brightness: 1.0,
+            ..Scene::default()
+        };
+        let at = |x| Placement {
+            x,
+            y: 0.5,
+            scale: 1.0,
+            rotation: 0.0,
+        };
+        scene.placements.insert("speaker-0/left".into(), at(0.1));
+        scene.placements.insert("speaker-1/left".into(), at(0.6));
+        let program = scene.program();
+        let frame = Frame::at(1.5, 0);
+        let render = |scene: &Scene, dev: &DeviceInfo| {
+            let mut out = Vec::new();
+            scene.render(dev, &program, &frame, &mut out);
+            out
+        };
+        assert_ne!(render(&scene, &leader), render(&scene, &follower));
+        scene.devices.insert(
+            follower.key.clone(),
+            DeviceSettings {
+                follow: Some(leader.key.clone()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(render(&scene, &leader), render(&scene, &follower));
+        assert!(scene.validate().is_ok());
+        // Following itself is refused; following a device that is gone falls back to
+        // its own place.
+        scene.devices.get_mut(&follower.key).unwrap().follow = Some(follower.key.clone());
+        assert!(scene.validate().is_err());
+        scene.devices.get_mut(&follower.key).unwrap().follow = Some("gone-9".into());
+        assert!(scene.validate().is_ok());
+        assert_ne!(render(&scene, &leader), render(&scene, &follower));
+        // A leader whose parts are named differently: the follower uses the leader's
+        // first saved place instead of its own.
+        let other_parts = DeviceInfo {
+            key: "speaker-2".into(),
+            parts: vec![PartInfo {
+                key: "body".into(),
+                ..follower.parts[0].clone()
+            }],
+            ..follower.clone()
+        };
+        scene.placements.insert("speaker-2/body".into(), at(0.1));
+        let at_leader = render(&scene, &leader);
+        scene.devices.get_mut(&follower.key).unwrap().follow = Some(other_parts.key.clone());
+        assert_eq!(render(&scene, &follower), at_leader);
+    }
+
+    #[test]
+    fn a_part_can_show_the_same_colours_as_another_part() {
+        let at = |x| Placement {
+            x,
+            y: 0.5,
+            scale: 1.0,
+            rotation: 0.0,
+        };
+        let base = device(vec![[0.0, 0.0], [1.0, 1.0]]);
+        let mut fans = base.parts[0].clone();
+        fans.key = "argb1".into();
+        fans.home = at(0.9);
+        let mut board = base.parts[0].clone();
+        board.key = "board".into();
+        board.home = at(0.1);
+        let dev = DeviceInfo {
+            parts: vec![board, fans],
+            ..base.clone()
+        };
+        let other = DeviceInfo {
+            key: "ram-1".into(),
+            ..base
+        };
+        let mut scene = Scene {
+            effect: Effect::Wave,
+            brightness: 1.0,
+            ..Scene::default()
+        };
+        scene.placements.insert("ram-1/left".into(), at(0.5));
+        let program = scene.program();
+        let frame = Frame::at(1.5, 0);
+        let render = |scene: &Scene, dev: &DeviceInfo| {
+            let mut out = Vec::new();
+            scene.render(dev, &program, &frame, &mut out);
+            out
+        };
+        let before = render(&scene, &dev);
+        assert_ne!(before[..2], before[2..]);
+        // Fans take the board's spot on the same device (no saved placement needed).
+        let mut settings = DeviceSettings::default();
+        settings
+            .part_follow
+            .insert("argb1".into(), format!("{}/board", dev.key));
+        scene.devices.insert(dev.key.clone(), settings);
+        let synced = render(&scene, &dev);
+        assert_eq!(synced[..2], synced[2..]);
+        assert!(scene.validate().is_ok());
+        // Or a part of another device, at its saved place.
+        scene
+            .devices
+            .get_mut(&dev.key)
+            .unwrap()
+            .part_follow
+            .insert("argb1".into(), "ram-1/left".into());
+        // Squeezed into a fan-sized spot there, so close to its colours, not a copy.
+        let near = |a: &[Rgb], b: &[Rgb]| {
+            a.iter()
+                .zip(b)
+                .all(|(a, b)| (0..3).all(|i| a[i].abs_diff(b[i]) <= 24))
+        };
+        let (far, here) = (render(&scene, &other), render(&scene, &dev));
+        assert!(near(&here[2..], &far), "{here:?} vs {far:?}");
+        assert!(!near(&before[2..], &far));
+        // Following itself is refused; a target that is gone falls back to its own place.
+        scene
+            .devices
+            .get_mut(&dev.key)
+            .unwrap()
+            .part_follow
+            .insert("argb1".into(), format!("{}/argb1", dev.key));
+        assert!(scene.validate().is_err());
+        scene
+            .devices
+            .get_mut(&dev.key)
+            .unwrap()
+            .part_follow
+            .insert("argb1".into(), "gone/x".into());
+        assert!(scene.validate().is_ok());
+        assert_eq!(render(&scene, &dev), before);
+    }
+
+    #[test]
+    fn colour_balance_scales_channels_and_is_validated() {
+        let dev = device(vec![[0.0, 0.0]]);
+        let mut scene = Scene {
+            effect: Effect::Solid,
+            brightness: 1.0,
+            ..Scene::default()
+        };
+        scene.devices.insert(
+            dev.key.clone(),
+            DeviceSettings {
+                color_override: Some([200, 200, 200]),
+                balance: [1.0, 0.5, 0.25],
+                ..Default::default()
+            },
+        );
+        let mut out = Vec::new();
+        scene.render(&dev, &scene.program(), &Frame::at(0.0, 0), &mut out);
+        assert_eq!(out, vec![[200, 100, 50]]);
+        assert!(scene.validate().is_ok());
+        scene.devices.get_mut(&dev.key).unwrap().balance = [1.0, 1.2, 1.0];
+        assert!(scene.validate().is_err());
+        // Neutral balance stays out of saved settings.
+        let json = serde_json::to_string(&DeviceSettings::default()).unwrap();
+        assert!(!json.contains("balance"), "{json}");
+        let old: DeviceSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.balance, crate::NEUTRAL_BALANCE);
     }
 
     #[test]

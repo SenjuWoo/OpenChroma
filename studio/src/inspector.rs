@@ -503,8 +503,58 @@ impl Studio {
                 } else {
                     settings.color_override = None;
                 }
+                let others: Vec<(String, String)> = self
+                    .inventory
+                    .devices
+                    .iter()
+                    .filter(|o| o.key != dev.key)
+                    .map(|o| (o.key.clone(), self.cfg.device_name(o).to_owned()))
+                    .collect();
+                let main = (
+                    self.cfg.scene.effect,
+                    self.cfg.scene.color,
+                    self.cfg.scene.accent,
+                );
+                let custom = self
+                    .cfg
+                    .scene
+                    .custom
+                    .clone()
+                    .map(|d| (d, self.cfg.scene.custom_name.clone()));
+                look_section(ui, main, custom, &mut settings.look);
+                let led_by = settings.follow.clone();
+                follow_row(ui, &others, &mut settings.follow);
+                // A leader is found by its saved places, so pin it where it is now.
+                if settings.follow != led_by
+                    && let Some(leader) = settings.follow.as_deref()
+                    && let Some(o) = self.inventory.devices.iter().find(|o| o.key == leader)
+                {
+                    for p in &o.parts {
+                        self.cfg
+                            .scene
+                            .placements
+                            .entry(Scene::placement_key(&o.key, &p.key))
+                            .or_insert(p.home);
+                    }
+                }
+                balance_section(ui, &mut settings.balance);
                 self.paint_section(ui, &dev.key, &mut settings);
                 let adjustable: Vec<_> = dev.parts.iter().filter(|p| p.adjustable).collect();
+                // 12 V RGB headers: one colour per header, but fans differ in how
+                // their red, green and blue wires are ordered.
+                let fixed: Vec<_> = dev
+                    .parts
+                    .iter()
+                    .filter(|p| !p.adjustable && p.kind == Kind::Strip)
+                    .collect();
+                if !fixed.is_empty() {
+                    ui.add_space(4.0);
+                    widgets::section(ui, "12 V RGB headers");
+                    for part in fixed {
+                        widgets::caption(ui, &part.name);
+                        crate::components_ui::color_order_row(ui, &part.key, &mut settings);
+                    }
+                }
                 if !adjustable.is_empty() {
                     ui.add_space(4.0);
                     widgets::section(ui, "Fans and strips");
@@ -512,6 +562,22 @@ impl Studio {
                         ui,
                         "Add what is plugged into each header, in chain order: fans show as rings on the desk. Or just set the LED count.",
                     );
+                    // Every light on the desk, as "<device>/<part>" with a label.
+                    let targets: Vec<(String, String, chroma_core::Placement)> = self
+                        .inventory
+                        .devices
+                        .iter()
+                        .flat_map(|o| {
+                            o.parts.iter().map(move |p| (o, p))
+                        })
+                        .map(|(o, p)| {
+                            (
+                                Scene::placement_key(&o.key, &p.key),
+                                self.part_label(o, p),
+                                p.home,
+                            )
+                        })
+                        .collect();
                     for part in adjustable {
                         crate::components_ui::header(
                             ui,
@@ -520,10 +586,20 @@ impl Studio {
                             part.points.len() as u16,
                             &mut settings,
                         );
+                        let own = Scene::placement_key(&dev.key, &part.key);
+                        if let Some((target, home)) =
+                            part_follow_row(ui, &part.key, &own, &targets, &mut settings.part_follow)
+                        {
+                            // A part of another device is found by its saved place, so
+                            // pin it where it is now (no visible change).
+                            if !target.starts_with(&format!("{}/", dev.key)) {
+                                self.cfg.scene.placements.entry(target).or_insert(home);
+                            }
+                        }
                     }
                 }
             });
-            if self.cfg.scene.effect == Effect::Screen && dev.kind == Kind::Speaker {
+            if self.cfg.scene.effect_on(&dev.key) == Effect::Screen && dev.kind == Kind::Speaker {
                 ui.add_space(4.0);
                 widgets::section(ui, "Screen areas");
                 widgets::caption(
@@ -555,10 +631,9 @@ impl Studio {
                         reset_part = true;
                     }
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    widgets::caption(ui, &dev.detail);
-                });
             });
+            // Its own line: beside the button, a long detail ran into it.
+            widgets::caption(ui, &dev.detail);
         });
         if close {
             self.selected = None;
@@ -816,6 +891,176 @@ impl Studio {
 
 /// Shown on devices driven by an experimental row (ADR-024).
 pub const EXPERIMENTAL_NOTE: &str = "Support for this model is new and untested. If it works or misbehaves, please report it on the project page.";
+
+/// "Effect on this device": an effect of its own instead of the main one, with its own
+/// colours and speed, and the main on-top layers kept or not.
+fn look_section(
+    ui: &mut Ui,
+    (main, color, accent): (Effect, Rgb, Rgb),
+    custom: Option<(chroma_core::EffectDef, String)>,
+    look: &mut Option<chroma_core::DeviceLook>,
+) {
+    ui.add_space(4.0);
+    widgets::section(ui, "Effect on this device");
+    let custom_label = |name: &str| {
+        if name.is_empty() {
+            "Your custom effect".to_owned()
+        } else {
+            name.to_owned()
+        }
+    };
+    let current = match look {
+        None => format!("Main effect ({})", main.label()),
+        Some(l) if l.effect == Effect::Custom => custom_label(&l.custom_name),
+        Some(l) => l.effect.label().to_owned(),
+    };
+    widgets::row(ui, "Plays", |ui| {
+        egui::ComboBox::from_id_salt("device-look")
+            .selected_text(current)
+            .width(170.0)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(look.is_none(), format!("Main effect ({})", main.label()))
+                    .clicked()
+                {
+                    *look = None;
+                }
+                for effect in Effect::ALL.into_iter().filter(|e| *e != Effect::Off) {
+                    let on = look.as_ref().is_some_and(|l| l.effect == effect);
+                    if ui.selectable_label(on, effect.label()).clicked() {
+                        let l = look.get_or_insert_with(|| chroma_core::DeviceLook {
+                            color,
+                            accent,
+                            ..Default::default()
+                        });
+                        l.effect = effect;
+                        l.custom = None;
+                        l.custom_name.clear();
+                    }
+                }
+                if let Some((def, name)) = &custom {
+                    let on = look.as_ref().is_some_and(|l| l.effect == Effect::Custom);
+                    if ui.selectable_label(on, custom_label(name)).clicked() {
+                        let l = look.get_or_insert_with(|| chroma_core::DeviceLook {
+                            color,
+                            accent,
+                            ..Default::default()
+                        });
+                        l.effect = Effect::Custom;
+                        l.custom = Some(def.clone());
+                        l.custom_name = name.clone();
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Give this device its own effect, for example speakers on screen ambience while everything else plays aurora.")
+    });
+    let Some(l) = look else {
+        return;
+    };
+    if l.effect != Effect::Screen {
+        colour_row(ui, "Primary colour", &mut l.color);
+        colour_row(ui, "Accent colour", &mut l.accent);
+    }
+    if l.effect.animated() || l.effect == Effect::Custom {
+        widgets::slider(ui, "Speed", &mut l.speed, 0.1..=4.0, |v| format!("{v:.1}x"));
+    }
+    widgets::row(ui, "On-top layers too", |ui| {
+        widgets::toggle(ui, &mut l.on_top)
+    })
+    .on_hover_text(
+        "Play the main on-top layers (key ripples, a soft key light) over this device's effect.",
+    );
+}
+
+/// "Same colours as": the device samples the effect where another device sits, so
+/// side-by-side parts (memory sticks, fans) change together instead of in a wave.
+fn follow_row(ui: &mut Ui, others: &[(String, String)], follow: &mut Option<String>) {
+    let current = follow
+        .as_deref()
+        .and_then(|k| others.iter().find(|(key, _)| key == k))
+        .map_or("Its own place", |(_, name)| name.as_str())
+        .to_owned();
+    widgets::row(ui, "Same colours as", |ui| {
+        egui::ComboBox::from_id_salt("follow")
+            .selected_text(current)
+            .width(170.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(follow, None, "Its own place");
+                for (key, name) in others {
+                    ui.selectable_value(follow, Some(key.clone()), name);
+                }
+            })
+            .response
+            .on_hover_text(
+                "Show exactly the same colours as another device, wherever this one sits on the desk.",
+            )
+    });
+}
+
+/// "Same colours as" for one fan or strip header: it shows the colours of another
+/// light's spot, e.g. fans matching the board logo or a memory stick. Returns the newly
+/// picked target and its starting place.
+fn part_follow_row(
+    ui: &mut Ui,
+    part: &str,
+    own: &str,
+    targets: &[(String, String, chroma_core::Placement)],
+    follow: &mut std::collections::BTreeMap<String, String>,
+) -> Option<(String, chroma_core::Placement)> {
+    let current = follow
+        .get(part)
+        .and_then(|t| targets.iter().find(|(key, _, _)| key == t))
+        .map_or("Its own place", |(_, name, _)| name.as_str())
+        .to_owned();
+    let mut picked = None;
+    widgets::row(ui, "Same colours as", |ui| {
+        egui::ComboBox::from_id_salt(("part-follow", part))
+            .selected_text(current)
+            .width(170.0)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(!follow.contains_key(part), "Its own place")
+                    .clicked()
+                {
+                    follow.remove(part);
+                }
+                for (key, name, home) in targets.iter().filter(|(key, _, _)| key != own) {
+                    let on = follow.get(part) == Some(key);
+                    if ui.selectable_label(on, name).clicked() && !on {
+                        follow.insert(part.to_owned(), key.clone());
+                        picked = Some((key.clone(), *home));
+                    }
+                }
+            })
+            .response
+            .on_hover_text(
+                "Show the same colours as another light, for example fans matching the board logo.",
+            )
+    });
+    picked
+}
+
+/// Per-device red, green and blue gains, for LEDs whose colours drift from the rest.
+fn balance_section(ui: &mut Ui, balance: &mut [f32; 3]) {
+    ui.add_space(4.0);
+    widgets::section(ui, "Colour balance");
+    widgets::caption(
+        ui,
+        "If this device shows colours differently from the others (too green, too pink), lower the colour it shows too much of.",
+    );
+    for (gain, label) in balance.iter_mut().zip(["Red", "Green", "Blue"]) {
+        let mut percent = *gain * 100.0;
+        if widgets::slider(ui, label, &mut percent, 0.0..=100.0, |v| format!("{v:.0}%")) {
+            *gain = (percent / 100.0).clamp(0.0, 1.0);
+        }
+    }
+    if *balance != chroma_core::NEUTRAL_BALANCE
+        && widgets::ghost(ui, "Reset colour balance").clicked()
+    {
+        *balance = chroma_core::NEUTRAL_BALANCE;
+    }
+}
 
 /// Small toggle-style button for the paint tools.
 fn tool_button(ui: &mut Ui, text: &str, active: bool) -> egui::Response {

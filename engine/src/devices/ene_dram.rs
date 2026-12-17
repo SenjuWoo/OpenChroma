@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 /// mixed colours (lavender, sky blue, orange) wash out towards white on memory. The
 /// brightest channel keeps its level (memory stays as bright as its own effects) and
 /// the weaker channels follow this curve relative to it, which restores saturation.
-const SATURATION_CURVE: f32 = 2.2;
+const SATURATION_CURVE: f32 = 1.6;
 
 /// One colour as sent to the controller, in its red, blue, green wire order.
 fn to_wire([r, g, b]: Rgb) -> [u8; 3] {

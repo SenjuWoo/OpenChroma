@@ -40,8 +40,31 @@ The reference plugin carries a board-name override for this board claiming 2 onb
 channel carries 4 colours (2 onboard, then parts `rgb1` and `rgb2`) and the board totals
 184 LEDs with 60-LED ARGB defaults. ASUS's specification lists 3 Addressable Gen 2 headers;
 whether a 12 V header is wired is not confirmed on hardware. If it is not, the controller
-receives 2 colours it does not show. The table above stays the record of what the board
+receives 2 colours it does not show. On the test board every fan answered on an ARGB header;
+nothing has been seen on the 12 V slots yet. The table above stays the record of what the board
 reports; the override replaces its topology.
+
+## Board RGB LED switch
+
+Armoury Crate turns the board's "RGB LED" power item off when its saved profile is dark and
+on when it applies an effect. With the item off, the controller accepts every packet and
+nothing lights: board LEDs, ARGB and 12 V headers stay dark for every program. The item is
+ASUS ATK item `0x13060040` ("RGB LED S0 Switch"; the S5 switch is `0x13060044`), read and
+written through the ASUS `atkexCom.axdata` COM server that Armoury Crate installs
+(`iAcpiGetItem`, `iAcpiSetItem(id, value, 1)`; needs administrator rights). At start the
+engine reads it and, if it is 0, sets it to 1 the way Armoury Crate does. It never writes 0.
+Without the COM server the engine logs why and carries on. Settings → Turn ASUS board
+lighting back on disables the check (ADR-027). The read path ran on the test board; the
+0 -> 1 write matches Armoury Crate's logged call but was not exercised by OpenChroma there.
+
+## Fans on one header
+
+Fans chained on one ARGB header share its power. A long chain at full brightness sags: blue
+fades first, so pure red and pure blue look right while light blue turns green or yellow.
+The per-header power limit (`DeviceSettings.power_limit`, a share of full white) scales the
+header down only when a frame would draw more; the per-header colour balance and colour
+order (`part_balance`, `color_order`) are applied after the effect, in the engine, just
+before the frame is sent. Splitting the chain across headers avoids the limit.
 
 ## Channels
 

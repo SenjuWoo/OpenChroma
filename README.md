@@ -25,13 +25,19 @@ One small, fast lighting app for Windows. It covers Razer, ASUS ROG / Aura, Logi
   - Each layer has a blend: normal, add, lighten, multiply or screen.
   - Effects save to your library and export as `.ocfx.json` files. A short share code lets anyone paste an effect in.
   - The format is documented in [docs/effect-format.md](docs/effect-format.md).
-- **On top layers.** Stack up to 4 layers over any effect: key ripples on a rainbow, starlight on aurora, rainbow key presses on music. They keep playing when you switch effects. Each layer has the full editor controls, and **Make it one custom effect** turns a combo into an effect you can save and share.
+- **On top layers.** Stack up to 4 layers over any effect: key ripples on a rainbow, starlight on aurora, rainbow key presses on music, or a soft key light so you can still see your keys under screen ambience. They keep playing when you switch effects. Each layer has the full editor controls, and **Make it one custom effect** turns a combo into an effect you can save and share.
+- **Mix effects per device.** Any device can play its own effect with its own colours: speakers on screen ambience, everything else on aurora, keyboard ripples on top of both.
 - **Community library (opt-in, off by default).** Browse and download effects other people shared, or submit your own. Shared effects are CC0. See [What the community library sends](#what-the-community-library-sends).
 - **Fans and strips.** For each ARGB header, tell OpenChroma what is plugged in, in chain order.
   - Presets cover fans with 8, 9, 12, 16, 18, 20, 24 or 34 LEDs and strips with 10 to 60 LEDs. Any other LED count can be typed in.
   - Fans show as real rings on the desk, so effects sweep around them.
   - A header you never set up still drives 60 LEDs, so connected fans light up straight away.
-- **Per-device control.** Turn a device on or off, give it its own brightness or a fixed colour, and set the length of each header.
+  - Per header fixes for fans that show the wrong colours:
+    - **Colour order:** for fans that read red, green and blue in another order (blue shows as green, for example).
+    - **Power limit:** for a long chain of fans that sags at full brightness, so light colours turn green or yellow. It dims the header only when a colour would draw too much.
+    - **Colour balance:** for fans that tint differently from your others.
+  - **Same colours as:** a header can show exactly the colours of another light, such as the board logo.
+- **Per-device control.** Turn a device on or off, give it its own brightness, a fixed colour or its own effect, and set the length of each header. **Colour balance** corrects LEDs that look too green or too pink, and **Same colours as** keeps two devices, such as two memory sticks, in step.
 - **Profiles.** Save, rename and switch looks from the top bar or the tray menu.
 - **Tray icon.** Closing the window keeps your lights running. From the tray you can switch profiles, pause automation, start the engine or quit everything.
 - **Automation.**
@@ -67,7 +73,7 @@ Only AMD chipsets (PIIX4 SMBus) are supported so far. OpenChroma only talks to k
 
 Graphics card lighting is not supported. There is no public protocol for those controllers, and guessed writes can change settings that persist or blank the display.
 
-Every command is volatile. OpenChroma never writes to device flash or onboard profiles, so your hardware goes back to its own default lighting whenever OpenChroma isn't running. Each family's protocol is written up in `docs/protocols/`.
+Every lighting command is volatile. OpenChroma never writes to device flash or onboard profiles, so your hardware goes back to its own default lighting whenever OpenChroma isn't running. One exception, on ASUS boards only: Armoury Crate can leave the board's "RGB LED" setting switched off, which keeps every board light dark for any app. The engine switches it back on at start, with the same call Armoury Crate uses when it applies an effect (not yet seen doing so on test hardware). That setting is stored in the board. OpenChroma never switches it off, and **Settings → Turn ASUS board lighting back on** disables this. Each family's protocol is written up in `docs/protocols/`.
 
 ## Privacy
 

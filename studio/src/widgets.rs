@@ -114,7 +114,8 @@ pub fn slider(
         pos2(rect.right() - 8.0, rect.top() + 34.0),
     );
     let mut changed = false;
-    if resp.is_pointer_button_down_on()
+    // A quick tap can press and release within one frame: handle the click too.
+    if (resp.is_pointer_button_down_on() || resp.clicked())
         && let Some(p) = resp.interact_pointer_pos()
     {
         let t = ((p.x - rail.left()) / rail.width()).clamp(0.0, 1.0);
