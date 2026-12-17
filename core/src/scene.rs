@@ -20,6 +20,7 @@ impl Default for Scene {
             devices: Default::default(),
             custom: None,
             custom_name: String::new(),
+            overlays: Vec::new(),
         }
     }
 }
@@ -128,20 +129,33 @@ impl Scene {
         if let Some(custom) = &self.custom {
             custom.validate()?;
         }
+        if self.overlays.len() > effect::MAX_OVERLAYS {
+            return Err(format!(
+                "At most {} layers can play on top",
+                effect::MAX_OVERLAYS
+            ));
+        }
+        for (i, layer) in self.overlays.iter().enumerate() {
+            layer
+                .validate()
+                .map_err(|e| format!("On-top layer {}: {e}", i + 1))?;
+        }
         if self.custom_name.chars().count() > 48 {
             return Err("The custom effect name is too long".into());
         }
         Ok(())
     }
 
-    /// The effect resolved for rendering, colours bound. Build it once per scene change.
+    /// The effect resolved for rendering, colours bound, with the on-top layers drawn
+    /// after the effect's own. Build it once per scene change. Off stays fully off.
     pub fn program(&self) -> Program {
         let def = match self.effect {
             Effect::Off => None,
             Effect::Custom => self.custom.clone(),
             e => effect::builtin(e),
         };
-        def.map_or_else(Program::black, |d| {
+        def.map_or_else(Program::black, |mut d| {
+            d.layers.extend(self.overlays.iter().cloned());
             Program::new(&d, self.color, self.accent, self.speed)
         })
     }
@@ -644,5 +658,87 @@ mod tests {
         assert!(scene.validate().is_err());
         let json = serde_json::to_string(&Scene::default()).unwrap();
         assert!(!json.contains("custom"), "old configs stay byte-compatible");
+    }
+
+    fn solid(color: Rgb, blend: effect::Blend) -> effect::Layer {
+        effect::Layer {
+            source: effect::Source::Solid {
+                color: effect::Paint::Rgb(color),
+            },
+            blend,
+            opacity: 1.0,
+            drive: None,
+            kinds: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn overlays_draw_on_top_of_any_effect() {
+        let mut scene = Scene {
+            effect: Effect::Solid,
+            color: [200, 0, 0],
+            brightness: 1.0,
+            ..Scene::default()
+        };
+        scene.overlays.push(solid([0, 0, 90], effect::Blend::Add));
+        assert_eq!(scene.sample(0.5, 0.5, 1.0, &[]), [200, 0, 90]);
+        scene
+            .overlays
+            .push(solid([0, 50, 0], effect::Blend::Normal));
+        assert_eq!(
+            scene.sample(0.5, 0.5, 1.0, &[]),
+            [0, 50, 0],
+            "drawn in order"
+        );
+        scene.effect = Effect::Off;
+        assert_eq!(scene.sample(0.5, 0.5, 1.0, &[]), [0; 3], "Off stays off");
+        assert!(scene.validate().is_ok());
+    }
+
+    #[test]
+    fn overlays_fill_a_full_custom_stack_and_raise_needs() {
+        let mut def = effect::builtin(Effect::Solid).unwrap();
+        def.layers = vec![solid([10, 0, 0], effect::Blend::Normal); effect::MAX_LAYERS];
+        let mut scene = Scene {
+            effect: Effect::Custom,
+            custom: Some(def),
+            brightness: 1.0,
+            ..Scene::default()
+        };
+        let ripple = effect::builtin(Effect::Ripple)
+            .unwrap()
+            .layers
+            .into_iter()
+            .find(|l| matches!(l.source, effect::Source::Ripple { .. }))
+            .unwrap();
+        assert!(!scene.program().needs().keys);
+        scene.overlays = vec![solid([0, 0, 7], effect::Blend::Add); effect::MAX_OVERLAYS - 1];
+        scene.overlays.push(ripple);
+        assert!(scene.validate().is_ok());
+        assert!(
+            scene.program().needs().keys,
+            "an on-top ripple listens to keys"
+        );
+        scene.overlays.truncate(1);
+        assert_eq!(
+            scene.sample(0.5, 0.5, 1.0, &[]),
+            [10, 0, 7],
+            "8 + overlays render"
+        );
+    }
+
+    #[test]
+    fn overlays_are_validated_and_stay_out_of_old_configs() {
+        let mut scene = Scene::default();
+        let json = serde_json::to_string(&scene).unwrap();
+        assert!(!json.contains("overlays"));
+        scene.overlays = vec![solid([1, 1, 1], effect::Blend::Add); effect::MAX_OVERLAYS + 1];
+        assert!(scene.validate().is_err(), "too many");
+        scene.overlays.truncate(1);
+        scene.overlays[0].opacity = 2.0;
+        assert!(scene.validate().is_err(), "out of range");
+        scene.overlays[0].opacity = 0.5;
+        let back: Scene = serde_json::from_str(&serde_json::to_string(&scene).unwrap()).unwrap();
+        assert_eq!(back.overlays, scene.overlays);
     }
 }

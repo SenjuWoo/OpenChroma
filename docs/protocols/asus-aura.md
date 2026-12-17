@@ -59,7 +59,8 @@ numbering is right. **Verify in bring-up**: if the onboard LEDs do not follow th
 
 - Optional `EC 52 53 00 01` (both reference implementations send it before direct mode;
   OpenRGB names it "Gen1"; meaning and persistence not established). Behind
-  `AuraLayout.gen1_init`, off. Turn on only if ARGB header output is wrong.
+  `AuraLayout.gen1_init`. On for the ROG STRIX B850-F since 0.3.0: its Gen 2 ARGB headers
+  stayed dark with direct frames alone. Off for experimental boards.
 - `EC 35 <effect channel> 00 00 FF` for the mainboard and for every ARGB channel whose strip
   length is above 0. 0xFF is the direct effect; the 4th byte (0) means "not a shutdown
   effect". Channels with length 0 keep their firmware effect; when a length is set later the

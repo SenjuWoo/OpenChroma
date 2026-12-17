@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
 
 pub const MAX_LAYERS: usize = 8;
+/// Layers a scene may stack on top of any effect (`Scene::overlays`).
+pub const MAX_OVERLAYS: usize = 4;
 pub const MAX_STOPS: usize = 8;
 /// Key events kept in a frame (the agent's ring size).
 pub const MAX_KEYS: usize = 16;
@@ -350,8 +352,14 @@ fn check_stops(stops: &[Stop]) -> Result<(), String> {
 impl EffectDef {
     /// Accepts a definition only when every number is finite and in range.
     pub fn validate(&self) -> Result<(), String> {
-        if !(1..=MAX_LAYERS).contains(&self.layers.len()) {
-            return Err(format!("an effect needs 1 to {MAX_LAYERS} layers"));
+        self.validate_up_to(MAX_LAYERS)
+    }
+
+    /// [`EffectDef::validate`] with a different layer cap: a scene's effect plus its
+    /// overlays renders as one stack of up to `MAX_LAYERS + MAX_OVERLAYS` layers.
+    fn validate_up_to(&self, max: usize) -> Result<(), String> {
+        if !(1..=max).contains(&self.layers.len()) {
+            return Err(format!("an effect needs 1 to {max} layers"));
         }
         for (i, layer) in self.layers.iter().enumerate() {
             layer
@@ -389,7 +397,7 @@ impl EffectDef {
 }
 
 impl Layer {
-    fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), String> {
         check("opacity", self.opacity, 0.0, 1.0)?;
         if let Some(d) = self.drive {
             check("drive amount", d.amount, 0.0, 1.0)?;
@@ -659,7 +667,7 @@ enum Ready {
 impl Program {
     /// Binds `def` to the scene colours. An invalid definition renders black.
     pub fn new(def: &EffectDef, primary: Rgb, accent: Rgb, speed: f32) -> Program {
-        if def.validate().is_err() {
+        if def.validate_up_to(MAX_LAYERS + MAX_OVERLAYS).is_err() {
             return Program::black();
         }
         let paint = |p: Paint| match p {

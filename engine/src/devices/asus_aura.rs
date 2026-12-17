@@ -117,9 +117,21 @@ pub static STRIX_B850_F: AuraLayout = AuraLayout {
         rgb_headers: 0,
         argb_channels: 3,
     },
-    overrides: &[],
+    // The SignalRGB reference plugin drives this board as 2 onboard LEDs plus 2 12 V
+    // RGB header LEDs on the mainboard channel. Sending 2 extra colours is harmless
+    // when nothing is plugged in, and lights 12 V fans when something is.
+    overrides: &[AuraOverride {
+        firmware: "AULA3-AR32-03",
+        topology: Topology {
+            onboard: 2,
+            rgb_headers: 2,
+            argb_channels: 3,
+        },
+    }],
     numbering: Numbering::Auto,
-    gen1_init: false,
+    // Its three ARGB headers are Gen 2: without this mode packet (sent by OpenRGB and
+    // SignalRGB before direct mode) connected fans stayed dark. Volatile; no commit.
+    gen1_init: true,
 };
 
 /// Experimental mainboard-class controllers (ADR-024; 18F3, 1939, 1AA6, 1BED in
@@ -690,7 +702,12 @@ mod tests {
 
     #[test]
     fn init_switches_mainboard_and_used_channels_to_direct() {
-        let mut aura = Aura::new(&STRIX_B850_F);
+        // Channel numbering only; the Gen 1 packet is covered by its own test.
+        static PLAIN: AuraLayout = AuraLayout {
+            gen1_init: false,
+            ..STRIX_B850_F
+        };
+        let mut aura = Aura::new(&PLAIN);
         with_lengths(&mut aura, &[10, 0, 1]);
         let mut io = MockIo::new();
         aura.init(&mut io).unwrap();
@@ -709,7 +726,7 @@ mod tests {
         // The descriptor can pin the numbering regardless of firmware.
         static PINNED: AuraLayout = AuraLayout {
             numbering: Numbering::MainboardFirst,
-            ..STRIX_B850_F
+            ..PLAIN
         };
         let mut pinned = Aura::new(&PINNED);
         pinned.firmware = Some("AULA3-AR32-0309".into());
@@ -745,7 +762,18 @@ mod tests {
         assert_eq!(&io.writes()[0][..5], &[0xec, 0x52, 0x53, 0x00, 0x01]);
         let mut io = MockIo::new();
         Aura::new(&STRIX_B850_F).init(&mut io).unwrap();
-        assert!(io.writes().iter().all(|w| w[1] != 0x52));
+        assert_eq!(
+            &io.writes()[0][..5],
+            &GEN1_INIT,
+            "the verified board sends it first"
+        );
+        assert!(io.writes().iter().all(|w| w[1] != 0x3f), "never a commit");
+        let mut io = MockIo::new();
+        Aura::new(&MAINBOARD).init(&mut io).unwrap();
+        assert!(
+            io.writes().iter().all(|w| w[1] != 0x52),
+            "experimental boards never"
+        );
     }
 
     #[test]

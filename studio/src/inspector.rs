@@ -61,6 +61,7 @@ impl Studio {
                             self.device_card(ui, d);
                         }
                         self.effect_card(ui, t);
+                        self.overlay_card(ui);
                     });
             });
     }

@@ -335,6 +335,24 @@ pub fn chip(ui: &mut Ui, dot: Option<Color32>, text: &str) -> Response {
     resp
 }
 
+/// Clickable pill: a quick-add choice. Lights up on hover.
+pub fn pill_button(ui: &mut Ui, text: &str) -> Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), desk::regular(12.5), desk::TEXT);
+    let size = vec2(galley.size().x + 24.0, 28.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let hot = ui.ctx().animate_bool_responsive(resp.id, resp.hovered());
+    let p = ui.painter();
+    p.rect_filled(rect, 14, desk::mix(RAISED, desk::CONTROL_HI, hot));
+    p.galley(
+        pos2(rect.left() + 12.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        desk::TEXT,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// Small amber pill such as "Experimental", right-aligned at `right_top`. Returns its
 /// rectangle.
 pub fn badge(p: &egui::Painter, right_top: Pos2, text: &str) -> Rect {

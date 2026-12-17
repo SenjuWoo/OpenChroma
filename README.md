@@ -25,6 +25,7 @@ One small, fast lighting app for Windows. It covers Razer, ASUS ROG / Aura, Logi
   - Each layer has a blend: normal, add, lighten, multiply or screen.
   - Effects save to your library and export as `.ocfx.json` files. A short share code lets anyone paste an effect in.
   - The format is documented in [docs/effect-format.md](docs/effect-format.md).
+- **On top layers.** Stack up to 4 layers over any effect: key ripples on a rainbow, starlight on aurora, rainbow key presses on music. They keep playing when you switch effects. Each layer has the full editor controls, and **Make it one custom effect** turns a combo into an effect you can save and share.
 - **Community library (opt-in, off by default).** Browse and download effects other people shared, or submit your own. Shared effects are CC0. See [What the community library sends](#what-the-community-library-sends).
 - **Fans and strips.** For each ARGB header, tell OpenChroma what is plugged in, in chain order.
   - Presets cover fans with 8, 9, 12, 16, 18, 20, 24 or 34 LEDs and strips with 10 to 60 LEDs. Any other LED count can be typed in.

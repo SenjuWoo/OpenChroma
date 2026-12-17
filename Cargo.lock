@@ -230,7 +230,7 @@ dependencies = [
 
 [[package]]
 name = "chroma-agent"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chroma-core",
  "serde_json",
@@ -239,7 +239,7 @@ dependencies = [
 
 [[package]]
 name = "chroma-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -248,7 +248,7 @@ dependencies = [
 
 [[package]]
 name = "chroma-engine"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chroma-core",
  "hidapi",
@@ -259,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "chroma-studio"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chroma-core",
  "eframe",

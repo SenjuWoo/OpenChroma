@@ -12,6 +12,7 @@ mod geometry;
 mod inspector;
 mod library;
 mod live;
+mod overlays_ui;
 mod persist;
 mod settings;
 mod system;

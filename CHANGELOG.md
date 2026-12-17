@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.1 - 2026-12-16
+
+### Added
+- **On top** layers: up to 4 layers that play over any effect and stay when you switch effects. You can stack key ripples, key glow, rainbow keys, starlight, a music pulse or a breathing glow on any effect, including your own.
+  - One-click presets.
+  - Every layer has the full layer-editor controls: source, colours, blend, opacity, what it follows (music or typing) and which device kinds it lights.
+  - **Make it one custom effect** folds the effect and its on-top layers into one effect, which you can save to your library and share.
+  - On-top layers are saved per profile. Off still turns every light off.
+
+### Fixed
+- ROG Strix B850-F: fans stayed dark.
+  - OpenChroma now sends the board's Gen 1 mode packet before direct mode, so fans on the ARGB headers take colour. The packet is volatile; nothing is saved to the board.
+  - The two 12 V RGB header LEDs are now driven too, so 4-pin RGB fans light.
+
 ## 0.3.0 - 2026-12-16
 
 ### Added

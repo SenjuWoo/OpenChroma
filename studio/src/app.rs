@@ -144,6 +144,8 @@ pub struct Studio {
     quitting: bool,
     // S2/S3: layer editor and effect library.
     pub editor: crate::editor::EditorState,
+    /// Drafts of the layers drawn on top of any effect.
+    pub overlays: crate::overlays_ui::OverlayState,
     pub library: crate::library::LibraryState,
 }
 
@@ -283,6 +285,7 @@ impl Studio {
             paint: None,
             name_edit: None,
             editor: crate::editor::EditorState::default(),
+            overlays: Default::default(),
             library: crate::library::LibraryState::new(demo),
         };
         studio.rebuild_inventory();

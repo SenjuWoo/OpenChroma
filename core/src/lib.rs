@@ -346,6 +346,10 @@ pub struct Scene {
     /// Display name of the custom effect (library item name).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub custom_name: String,
+    /// Layers drawn on top of whatever effect is chosen (key ripples over a rainbow,
+    /// starlight over aurora). Up to `effect::MAX_OVERLAYS`; they survive effect changes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub overlays: Vec<effect::Layer>,
 }
 
 /// Persisted settings. Only the studio writes this file.

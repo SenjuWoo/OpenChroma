@@ -595,7 +595,7 @@ impl Studio {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 6.0;
                     ui.push_id(("layer", i), |ui| {
-                        if let Some(o) = layer_header(ui, i, n, layer, selected) {
+                        if let Some(o) = layer_header(ui, i, n, layer, selected, n > 1) {
                             op = Some(o);
                         }
                         if selected {
@@ -735,19 +735,21 @@ impl Studio {
     }
 }
 
-enum LayerOp {
+pub(crate) enum LayerOp {
     Select(usize),
     Up(usize),
     Down(usize),
     Remove(usize),
 }
 
-fn layer_header(
+/// One layer's title row: select, move up and down, remove (when `removable`).
+pub(crate) fn layer_header(
     ui: &mut Ui,
     i: usize,
     n: usize,
     layer: &LayerDraft,
     selected: bool,
+    removable: bool,
 ) -> Option<LayerOp> {
     let mut op = None;
     ui.horizontal(|ui| {
@@ -811,7 +813,7 @@ fn layer_header(
             op = Some(LayerOp::Down(i));
         }
         let remove = ui
-            .add_enabled_ui(n > 1, |ui| {
+            .add_enabled_ui(removable, |ui| {
                 widgets::icon_button(ui, 28.0, false, |p, c, col| {
                     desk::icon::close(p, c, 18.0, col)
                 })
@@ -872,7 +874,7 @@ fn pct(v: f32) -> String {
     format!("{:.0}%", v * 100.0)
 }
 
-fn layer_body(ui: &mut Ui, i: usize, d: &mut LayerDraft, scene: (Rgb, Rgb)) {
+pub(crate) fn layer_body(ui: &mut Ui, i: usize, d: &mut LayerDraft, scene: (Rgb, Rgb)) {
     labelled(ui, "Draws");
     let kinds: Vec<(SourceKind, &str)> = SourceKind::ALL.iter().map(|k| (*k, k.label())).collect();
     pick(ui, &format!("src-{i}"), &kinds, &mut d.kind);

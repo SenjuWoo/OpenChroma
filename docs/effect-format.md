@@ -160,6 +160,15 @@ Reading a code:
 An effect whose code would be longer than 12,000 characters can still be shared as a
 file.
 
+## On-top layers (settings, not effect files)
+
+A scene in `settings.json` can carry `overlays`: up to 4 layers in the same layer format
+as above. They are drawn after the chosen effect's own layers, so one effect plus its
+overlays renders as a stack of up to 12 layers. Overlays are saved per profile and are not
+part of an effect file. To share a combo, fold it into one effect first (the studio's
+**Make it one custom effect**, at most 8 layers together). When the effect is Off, nothing
+is drawn, overlays included.
+
 ## Versioning
 
 - Readers accept `version` up to the highest version they know. This build reads version 1.
