@@ -2,6 +2,8 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod app;
+#[cfg(test)]
+mod app_icon;
 mod community;
 mod components_ui;
 mod demo;
@@ -55,6 +57,19 @@ fn main() {
         }
         args.drain(at..(at + 2).min(args.len()));
     }
+    let flag = |name: &str| args.iter().any(|a| a == name);
+    if flag("--install-elevated") {
+        std::process::exit(system::install_elevated_main(&args));
+    }
+    if flag("--install") {
+        std::process::exit(system::install_main(&args));
+    }
+    if flag("--uninstall-elevated") {
+        std::process::exit(system::uninstall_elevated_main(&args));
+    }
+    if flag("--uninstall") {
+        std::process::exit(system::uninstall_main(&args));
+    }
     if let Some(at) = args.iter().position(|a| a == "--stop-services") {
         std::process::exit(system::stop_services_elevated(&args[at + 1..]));
     }
@@ -89,6 +104,12 @@ fn main() {
             Err(_) => None,
         }
     };
+    if !demo {
+        // Sign-in entries written by older versions (off the UI thread: COM and registry).
+        let _ = std::thread::Builder::new()
+            .name("repair-autostart".into())
+            .spawn(system::repair_autostart);
+    }
     let icon = egui::IconData {
         rgba: desk::icon_rgba(64),
         width: 64,

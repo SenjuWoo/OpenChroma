@@ -19,11 +19,11 @@ function Step($name, [scriptblock]$cmd) {
 Step 'fmt' { cargo fmt --all -- --check }
 Step 'clippy' { cargo clippy --workspace --all-targets --all-features --locked -- -D warnings }
 Step 'test' { cargo test --workspace --locked }
-# ADR-022 item 7: core, engine and agent contain no network code; only the studio's
+# ADR-022 item 7: core, engine, agent, setup and tools contain no network code; only the studio's
 # opt-in community client may connect.
 function NoNetwork {
     $pattern = 'WinHttp|WinINet|Wininet|Win32_Networking|std::net|TcpStream|UdpSocket|TcpListener|WSAStartup|URLDownloadToFile|URLOpenStream|\breqwest\b|\bureq\b|\bhyper::|\bsocket2\b'
-    $hits = Get-ChildItem core, engine, agent -Recurse -Include *.rs, Cargo.toml -File |
+    $hits = Get-ChildItem core, engine, agent, setup, tools -Recurse -Include *.rs, Cargo.toml -File |
         Select-String -Pattern $pattern
     $hits | ForEach-Object { Write-Output "error: network API in $($_.Path | Resolve-Path -Relative):$($_.LineNumber): $($_.Line.Trim())" }
     $loaded = foreach ($name in 'openchroma-engine', 'openchroma-agent') {

@@ -21,7 +21,8 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Registry::{
-    HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    RegCloseKey, RegDeleteKeyValueW, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, RegSetKeyValueW,
 };
 use windows_sys::Win32::System::Services::{
     ChangeServiceConfigW, QUERY_SERVICE_CONFIGW, QueryServiceConfigW, SERVICE_CHANGE_CONFIG,
@@ -590,4 +591,191 @@ pub fn shell_open(target: &str) {
             SW_SHOWNORMAL,
         )
     };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tray icon visibility (Windows 11 keeps new tray icons in the overflow menu)
+
+const NOTIFY_KEY: &str = r"Control Panel\NotifyIconSettings";
+
+pub struct NotifyEntry {
+    /// Subkey name under `NotifyIconSettings`.
+    pub key: String,
+    /// The user (or Windows) already decided whether it shows on the taskbar.
+    pub has_promoted: bool,
+}
+
+fn reg_string(root: HKEY, key: &[u16], name: &str) -> Option<String> {
+    let name = wide(name);
+    let mut buf = vec![0u16; 1024];
+    let mut bytes = (buf.len() * 2) as u32;
+    // SAFETY: buffer and size describe `buf`.
+    let rc = unsafe {
+        RegGetValueW(
+            root,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return None;
+    }
+    buf.truncate(bytes as usize / 2);
+    while buf.last() == Some(&0) {
+        buf.pop();
+    }
+    Some(String::from_utf16_lossy(&buf))
+}
+
+/// Whether a `NotifyIconSettings` path names `exe`. Windows writes paths inside known
+/// folders as `{folder GUID}\rest`, so those match on the rest.
+pub fn notify_path_matches(entry: &str, exe: &str) -> bool {
+    let (entry, exe) = (entry.to_lowercase(), exe.to_lowercase());
+    if entry == exe {
+        return true;
+    }
+    match (entry.starts_with('{'), entry.find('}')) {
+        (true, Some(end)) => {
+            let rest = &entry[end + 1..];
+            rest.starts_with('\\') && exe.ends_with(rest)
+        }
+        _ => false,
+    }
+}
+
+/// The shell's record for the tray icon of `exe`, once Windows has created it.
+pub fn notify_icon_entry(exe: &std::path::Path) -> Option<NotifyEntry> {
+    let exe = exe.display().to_string();
+    let root_key = wide(NOTIFY_KEY);
+    let mut root: HKEY = null_mut();
+    // SAFETY: out pointer; closed below.
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, root_key.as_ptr(), 0, KEY_READ, &mut root) }
+        != ERROR_SUCCESS
+    {
+        return None;
+    }
+    let mut found = None;
+    for index in 0.. {
+        let mut name = [0u16; 256];
+        let mut len = name.len() as u32;
+        // SAFETY: buffer and length describe `name`.
+        let rc = unsafe {
+            RegEnumKeyExW(
+                root,
+                index,
+                name.as_mut_ptr(),
+                &mut len,
+                null(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            break;
+        }
+        let sub = String::from_utf16_lossy(&name[..len as usize]);
+        let key = wide(format!("{NOTIFY_KEY}\\{sub}"));
+        if reg_string(HKEY_CURRENT_USER, &key, "ExecutablePath")
+            .is_some_and(|p| notify_path_matches(&p, &exe))
+        {
+            let value = wide("IsPromoted");
+            let mut data = 0u32;
+            let mut size = 4u32;
+            // SAFETY: 4-byte buffer.
+            let has_promoted = unsafe {
+                RegGetValueW(
+                    HKEY_CURRENT_USER,
+                    key.as_ptr(),
+                    value.as_ptr(),
+                    RRF_RT_REG_DWORD,
+                    null_mut(),
+                    (&mut data as *mut u32).cast(),
+                    &mut size,
+                )
+            } == ERROR_SUCCESS;
+            found = Some(NotifyEntry {
+                key: sub,
+                has_promoted,
+            });
+            break;
+        }
+    }
+    unsafe { RegCloseKey(root) };
+    found
+}
+
+pub fn set_notify_icon_promoted(sub: &str) -> Result<(), String> {
+    let key = wide(format!("{NOTIFY_KEY}\\{sub}"));
+    let value = wide("IsPromoted");
+    let one = 1u32;
+    // SAFETY: 4-byte value.
+    let rc = unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            value.as_ptr(),
+            REG_DWORD,
+            (&one as *const u32).cast(),
+            4,
+        )
+    };
+    if rc == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(win32_message(rc))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Start menu shortcut
+
+/// Writes a `.lnk` at `lnk` that opens `target` (its folder as working directory and its
+/// first icon).
+pub fn create_shortcut(lnk: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use windows::core::{HSTRING, Interface};
+    let _com = super::task::Com::enter()?;
+    let dir = target.parent().unwrap_or(target);
+    // SAFETY: COM calls on interfaces owned by this function; strings outlive the calls.
+    unsafe {
+        let link: IShellLinkW =
+            CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).map_err(|e| e.message())?;
+        link.SetPath(&HSTRING::from(target.as_os_str()))
+            .map_err(|e| e.message())?;
+        link.SetWorkingDirectory(&HSTRING::from(dir.as_os_str()))
+            .map_err(|e| e.message())?;
+        link.SetDescription(&HSTRING::from("RGB lighting for all your devices"))
+            .map_err(|e| e.message())?;
+        link.SetIconLocation(&HSTRING::from(target.as_os_str()), 0)
+            .map_err(|e| e.message())?;
+        let file: IPersistFile = link.cast().map_err(|e| e.message())?;
+        file.Save(&HSTRING::from(lnk.as_os_str()), true)
+            .map_err(|e| e.message())
+    }
+}
+
+#[cfg(test)]
+mod notify_tests {
+    use super::notify_path_matches;
+
+    #[test]
+    fn notify_paths_match_plain_and_known_folder_forms() {
+        let exe = r"C:\Program Files\OpenChroma\openchroma-agent.exe";
+        assert!(notify_path_matches(exe, exe));
+        assert!(notify_path_matches(
+            r"{6D809377-6AF0-444B-8957-A3773F02200E}\OpenChroma\openchroma-agent.exe",
+            exe
+        ));
+        assert!(!notify_path_matches(
+            r"{6D809377-6AF0-444B-8957-A3773F02200E}\Other\openchroma-agent.exe",
+            exe
+        ));
+        assert!(!notify_path_matches(r"Z:\x\openchroma-agent.exe", exe));
+    }
 }

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.5.0 - 2026-12-18
+
+### Added
+- **Installer.** `OpenChroma-Setup-<version>.exe` installs OpenChroma like any other Windows app: into `C:\Program Files\OpenChroma`, with a **Start** entry (Windows Search finds it), an entry in **Settings > Apps** with an uninstaller, and **Start OpenChroma when I sign in** ticked by default. Windows asks for administrator approval once. Running it again updates in place. Silent install: `--quiet`.
+- **Your settings come along.** The installer copies the settings of the copy you used before (a ZIP folder or an older install) to `%LOCALAPPDATA%\OpenChroma`.
+- **Install from a ZIP copy.** Settings shows **Install OpenChroma** in a copy that runs from its own folder, and **Uninstall** in the installed one.
+- **Uninstaller.** Removes the program, its Start and Apps entries, the sign-in task and the tray's sign-in entry, and turns back on any vendor lighting service OpenChroma turned off. Your lighting settings stay unless you tick **Also delete my lighting settings**.
+- The tray icon shows on the taskbar right after installing instead of in the hidden icons menu (until you move it yourself).
+- App icon and version details on every OpenChroma program: Task Manager shows **OpenChroma**, **OpenChroma lighting engine** and **OpenChroma tray** instead of file names.
+
+### Fixed
+- **No tray icon after a restart** when Start with Windows had been turned on in 0.2 or earlier: only the engine started at sign-in. OpenChroma now repairs the sign-in entries the next time it opens, and the installer sets them up from scratch.
+
+### Changed
+- A copy in Program Files keeps its settings in `%LOCALAPPDATA%\OpenChroma`, also when a part of it runs with administrator rights.
+- `scripts/package.ps1` builds the installer next to the portable ZIP and removes older versions' files from `dist`.
+
 ## 0.4.0 - 2026-12-17
 
 ### Added

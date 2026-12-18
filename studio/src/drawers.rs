@@ -379,6 +379,9 @@ impl Studio {
                 "Starts the small lighting engine with administrator rights when you sign in (needed for memory lighting). Windows asks for approval once. This window stays closed."
             },
         );
+        if !self.demo {
+            self.install_row(ui);
+        }
         self.app_settings(ui);
         ui.add_space(6.0);
         widgets::section(ui, "Engine");
@@ -552,4 +555,42 @@ fn warning_line(ui: &mut Ui, text: &str) {
         desk::icon::warning(ui.painter(), r.center(), 14.0, AMBER);
         ui.label(RichText::new(text).font(desk::regular(12.5)).color(MUTED));
     });
+}
+
+impl Studio {
+    /// Install (a copy running from its own folder) or uninstall (the installed copy).
+    fn install_row(&mut self, ui: &mut Ui) {
+        let (here, version) = self
+            .install_info
+            .get_or_insert_with(|| (system::is_installed_copy(), system::installed_version()))
+            .clone();
+        ui.add_space(6.0);
+        let (label, button) = if here {
+            ("Installed app", "Uninstall...")
+        } else {
+            ("Install OpenChroma", "Install...")
+        };
+        let clicked = widgets::row(ui, label, |ui| widgets::soft(ui, button).clicked());
+        let caption = match (here, &version) {
+            (true, v) => format!(
+                "Version {} in Program Files, listed in Windows Settings > Apps. Uninstalling keeps your lighting settings unless you choose otherwise.",
+                v.as_deref().unwrap_or(env!("CARGO_PKG_VERSION"))
+            ),
+            (false, Some(v)) => format!(
+                "Version {v} is installed; this copy runs from its own folder. Install to replace the installed version with this one."
+            ),
+            (false, None) => "Adds OpenChroma to Start and to Windows Settings > Apps, starts it when you sign in, and keeps your settings.".into(),
+        };
+        widgets::caption(ui, caption);
+        if clicked {
+            let result = if here {
+                system::start_uninstall()
+            } else {
+                system::start_install()
+            };
+            if let Err(e) = result {
+                self.toast(e, Tone::Warn);
+            }
+        }
+    }
 }

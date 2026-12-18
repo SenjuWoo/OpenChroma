@@ -43,7 +43,9 @@ fn find_home() -> PathBuf {
     if let Some(dir) = std::env::var_os("OPENCHROMA_HOME") {
         return PathBuf::from(dir);
     }
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = std::env::current_exe()
+        && !under_program_files(&exe)
+    {
         let dir = exe.with_file_name("state");
         if fs::create_dir_all(&dir).is_ok() {
             let probe = dir.join(".write-test");
@@ -56,6 +58,24 @@ fn find_home() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(|base| PathBuf::from(base).join("OpenChroma"))
         .unwrap_or_else(|| PathBuf::from("state"))
+}
+
+/// Installed copies (Program Files) keep settings per user in `%LOCALAPPDATA%`, also
+/// when a process there runs with administrator rights and could write next to itself.
+fn under_program_files(exe: &std::path::Path) -> bool {
+    let roots: Vec<String> = ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"]
+        .iter()
+        .filter_map(|v| std::env::var(v).ok())
+        .collect();
+    inside_any(&exe.to_string_lossy(), &roots)
+}
+
+fn inside_any(path: &str, roots: &[String]) -> bool {
+    let path = path.to_lowercase();
+    roots.iter().filter(|r| !r.is_empty()).any(|r| {
+        let root = r.trim_end_matches('\\').to_lowercase() + "\\";
+        path.starts_with(&root)
+    })
 }
 
 fn decode(bytes: &[u8]) -> Result<Config, String> {
@@ -305,6 +325,24 @@ mod tests {
 
 #[cfg(test)]
 mod fixture_tests {
+    #[test]
+    fn program_files_copies_never_use_a_state_folder_beside_them() {
+        let roots = vec![r"C:\Program Files".to_string(), String::new()];
+        assert!(super::inside_any(
+            r"C:\Program Files\OpenChroma\OpenChroma.exe",
+            &roots
+        ));
+        assert!(super::inside_any(
+            r"c:\program files\openchroma\x.exe",
+            &roots
+        ));
+        assert!(!super::inside_any(r"C:\Program Files2\x.exe", &roots));
+        assert!(!super::inside_any(
+            r"D:\Apps\OpenChroma\OpenChroma.exe",
+            &roots
+        ));
+    }
+
     /// `scripts/fixtures/stress` is the worst-case scene `measure.ps1` runs (ADR-026).
     #[test]
     fn stress_fixture_is_a_valid_eight_layer_scene() {

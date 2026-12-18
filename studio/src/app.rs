@@ -123,6 +123,8 @@ pub struct Studio {
     pub preview_grid: Vec<Rgb>,
     grid_tick: Option<Instant>,
     pub autostart: Option<bool>,
+    /// (this copy is the installed one, installed version), read once.
+    pub install_info: Option<(bool, Option<String>)>,
     /// Pending start-up query or change (a change may wait on a UAC prompt), off the
     /// UI thread. The flag is true for a change.
     pub autostart_job: Option<(std::sync::mpsc::Receiver<Result<bool, String>>, bool)>,
@@ -276,6 +278,7 @@ impl Studio {
             preview_grid,
             grid_tick: None,
             autostart: None,
+            install_info: None,
             autostart_job: None,
             launch_job,
             agent_link: AgentLink::open(&ctx, demo),

@@ -863,3 +863,53 @@ Decision:
 Rejected: a separate palette object referenced by name from effects (a shared effect would
 depend on the receiver's palettes); per-press state such as cycling through colours in
 press order (breaks stateless rendering; random and progress cover the use).
+
+## ADR-029 Installed app: setup, Start, Apps, uninstall
+
+Context: 0.4 shipped as a ZIP. Nothing appeared in Start, Windows Search or Settings > Apps,
+there was no uninstaller, and turning on Start with Windows in 0.2 or earlier had written only
+an engine Run value, so after 0.3 added the tray, a restart started no tray icon.
+
+Decision:
+1. `OpenChroma-Setup-<version>.exe` (crate `setup`) carries the program files as a payload
+   (format in `setup/src/payload.rs`, packed by `scripts/package.ps1`), unpacks them to the temp
+   folder and runs `OpenChroma.exe --install` from there. All install logic lives in the studio
+   (`studio/src/system/install.rs`), so a ZIP copy installs itself the same way (Settings >
+   Install OpenChroma).
+2. Machine-wide install to `%ProgramFiles%\OpenChroma`: the engine runs with administrator
+   rights at sign-in, so its executable must sit where only administrators can write (a
+   per-user folder would let any program swap what runs elevated). Start entry in the
+   all-users Programs folder, Apps entry under HKLM `...\Uninstall\OpenChroma`.
+3. Settings stay per user in `%LOCALAPPDATA%\OpenChroma`. A copy under Program Files never uses
+   a `state` folder beside itself (core `storage::find_home`), even when elevated. On install,
+   settings are copied from the older copy's folder (task `--home`, tray Run value, an older
+   engine Run value's folder, or the installer's own `state`) when the new folder has none.
+4. One UAC prompt per install or uninstall: `--install-elevated` copies files (a file in use is
+   renamed aside and deleted at the next restart), writes the Apps entry and shortcut, and
+   registers the sign-in task; `--uninstall-elevated` restores recorded vendor services,
+   removes the task, the shortcut, the Apps entry and the program folder. The uninstaller runs
+   from a temp copy of itself. Only the folder from `install_dir()` is ever deleted, never a
+   path from the command line.
+5. Before copying, running roles are asked to quit through their events, and only roles that
+   run are signalled: the events are auto-reset, so a signal nobody consumes would make the
+   next process of that role quit at start.
+6. Tray visibility: Windows 11 puts new tray icons in the overflow menu. After the installed
+   tray first shows its icon, the installer sets `IsPromoted = 1` on its
+   `HKCU\Control Panel\NotifyIconSettings` entry only when that value is absent, so a later
+   choice by the user stands.
+7. The studio repairs sign-in entries at start when the sign-in task points at its folder:
+   adds the tray's Run value if missing and removes the redundant engine Run value.
+8. Every executable embeds the icon, version information (FileDescription shows in Task
+   Manager) and a manifest (`asInvoker`, so installer detection never elevates the setup;
+   Common Controls 6 for task dialogs in the studio and setup) through `tools/winres`, which
+   writes the `.res` directly: no resource compiler needed.
+9. The portable ZIP stays. Neither the setup nor the installer touches the network.
+10. Accepted trade-offs: the administrator steps run the installer from the temp folder
+    and copy from there (as installers do; a program running as the same user could swap
+    files in between). The uninstaller started from Settings > Apps hands off to its temp
+    copy and exits at once, so the program folder can go; the temp copy shows the result.
+11. Failure handling: settings are migrated after the old copies stopped (a closing studio
+    saves pending edits); when the administrator step is declined or fails, the programs that
+    were running start again, and the uninstaller removes sign-in entries only after its
+    administrator step succeeded and removes nothing when a vendor service it turned off
+    cannot be turned back on. A silent update keeps the user's start-up choice.

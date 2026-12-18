@@ -17,10 +17,10 @@ const NOT_FOUND: i32 = 0x8007_0002_u32 as i32;
 
 /// COM for the current thread: joins the MTA, or uses the apartment the thread
 /// already has (the UI thread is an STA).
-struct Com(bool);
+pub(super) struct Com(bool);
 
 impl Com {
-    fn enter() -> Result<Self, String> {
+    pub(super) fn enter() -> Result<Self, String> {
         // SAFETY: balanced by Drop when this call initialised COM.
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if hr.is_ok() {
@@ -65,6 +65,15 @@ pub fn exists(name: &str) -> bool {
     };
     // SAFETY: COM call on a live folder interface.
     unsafe { folder.GetTask(&BSTR::from(name)) }.is_ok()
+}
+
+/// The task's definition, to see where an older copy pointed it.
+pub fn xml(name: &str) -> Option<String> {
+    let (_com, folder) = root().ok()?;
+    // SAFETY: COM calls on live interfaces.
+    unsafe { folder.GetTask(&BSTR::from(name)).and_then(|t| t.Xml()) }
+        .ok()
+        .map(|x| x.to_string())
 }
 
 /// Starts the task now. Returns false if it does not exist or could not start.

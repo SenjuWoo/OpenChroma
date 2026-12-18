@@ -9,9 +9,16 @@
 //! table, matching and all text live in `system/table.rs` (pure, tested); Win32 calls live in
 //! `system/win.rs`.
 
+mod dialog;
+mod install;
 mod table;
 mod task;
 mod win;
+
+pub use install::{
+    install_elevated_main, install_main, installed_version, is_installed_copy, repair_autostart,
+    start_install, start_uninstall, uninstall_elevated_main, uninstall_main,
+};
 
 use std::ffi::OsStr;
 use std::os::windows::process::CommandExt;

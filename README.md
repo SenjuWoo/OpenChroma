@@ -64,11 +64,19 @@ OpenChroma runs every light on your desk from one place: Razer, ASUS ROG / Aura,
 
 ## Get started
 
-1. Download `OpenChroma-<version>-win64.zip` from [Releases](https://github.com/SenjuWoo/OpenChroma/releases/latest) and unzip it anywhere, for example `C:\Program Files\OpenChroma`.
-2. Run **`OpenChroma.exe`**. It starts the lighting engine and the tray icon for you.
-3. Optional: turn on **Settings → Start with Windows**. The engine then starts at sign-in with administrator rights, which RGB memory needs (Windows asks once).
+1. Download **`OpenChroma-Setup-<version>.exe`** from [Releases](https://github.com/SenjuWoo/OpenChroma/releases/latest) and run it.
+2. Click **Install** and approve the Windows prompt once. OpenChroma goes to `C:\Program Files\OpenChroma`, shows up in Start and in **Settings > Apps**, and starts with Windows (untick that in the first window if you don't want it).
+3. OpenChroma opens; the tray icon sits on the taskbar. Closing the window keeps your lights running.
 
-Settings live in a `state` folder next to the program when that folder is writable, otherwise in `%LOCALAPPDATA%\OpenChroma`. With Start with Windows on, keep OpenChroma in a folder only administrators can change, such as `C:\Program Files\OpenChroma`.
+Updating: run the newer setup; it replaces the installed version and keeps your settings. Removing: **Settings > Apps > OpenChroma > Uninstall**, or **Uninstall** in OpenChroma's Settings.
+
+The setup isn't code-signed, so Windows SmartScreen may say it doesn't recognise it: **More info → Run anyway**. The SHA-256 of every file is in the release notes.
+
+<details>
+<summary>Portable copy (ZIP)</summary>
+
+Unzip `OpenChroma-<version>-win64.zip` anywhere and run `OpenChroma.exe`. Settings stay in a `state` folder next to it. **Settings → Install OpenChroma** turns it into the installed app later and brings the settings along. Silent install for scripts: `OpenChroma-Setup-<version>.exe --quiet` (`--no-autostart`, `--no-launch`).
+</details>
 
 ## Supported devices
 

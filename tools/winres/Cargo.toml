@@ -1,0 +1,10 @@
+[package]
+name = "chroma-winres"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Build-time helper: writes a Windows .res (icon, version info, manifest) for the linker."
+
+[lib]
+path = "src/lib.rs"
