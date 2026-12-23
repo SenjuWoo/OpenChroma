@@ -231,6 +231,7 @@ impl<L: Launcher, F: Feed, W: Wire> Watch<L, F, W> {
 
     /// `Some(target)`: keep a helper for `target` running. `None`: stop it after [`LINGER`].
     pub fn want(&mut self, target: Option<usize>, now: Instant) {
+        self.receive(now);
         match target {
             Some(target) => {
                 self.linger_until = None;
@@ -254,9 +255,9 @@ impl<L: Launcher, F: Feed, W: Wire> Watch<L, F, W> {
         self.update_state();
     }
 
-    /// The latest running payload if it is newer than [`FRESH_GRID`].
-    pub fn poll(&mut self, now: Instant) -> Option<&W::Output> {
-        self.drive(now);
+    /// Takes in the newest message. Always before [`Self::drive`] judges the heartbeat:
+    /// a caller that was held up elsewhere must not blame a helper that kept beating.
+    fn receive(&mut self, now: Instant) {
         if let Some(helper) = self.helper.as_mut()
             && let Some(bytes) = self.feed.read_new()
             && let Some(header) = self.wire.read(bytes, helper.target)
@@ -272,6 +273,12 @@ impl<L: Launcher, F: Feed, W: Wire> Watch<L, F, W> {
             self.window_frames += W::frame(&header).saturating_sub(previous);
             helper.header = Some(header);
         }
+    }
+
+    /// The latest running payload if it is newer than [`FRESH_GRID`].
+    pub fn poll(&mut self, now: Instant) -> Option<&W::Output> {
+        self.receive(now);
+        self.drive(now);
         if now >= self.next_sample {
             let elapsed = now.duration_since(self.window_start).as_secs_f32();
             self.fps = if elapsed > 0.0 {
@@ -945,6 +952,18 @@ mod tests {
         );
         // Helper silent for just over 1 s: dark, but not yet restarted.
         assert!(!rig.poll(6100));
+        assert_eq!(rig.spawned().len(), 1);
+    }
+
+    #[test]
+    fn a_held_up_caller_does_not_kill_a_beating_helper() {
+        let mut rig = rig();
+        rig.watch.want(Some(0), rig.at(0));
+        rig.beat(0, 1000, 0, CaptureState::Running);
+        // The engine was busy for 4 s; the helper kept writing.
+        rig.send(0, 2, CaptureState::Running, None);
+        rig.watch.want(Some(0), rig.at(5000));
+        assert!(rig.poll(5000));
         assert_eq!(rig.spawned().len(), 1);
     }
 

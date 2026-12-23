@@ -12,8 +12,8 @@ path = "src/main.rs"
 chroma-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-miniz_oxide = "=0.8.9"
-eframe = { version = "=0.33.3", default-features = false, features = ["glow", "default_fonts"] }
+miniz_oxide = "=0.9.1"
+eframe = { version = "=0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
 windows = { workspace = true, features = [
   "Win32_System_Com",
   "Win32_System_Ole",

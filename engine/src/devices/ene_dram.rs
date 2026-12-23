@@ -58,6 +58,9 @@ const SMALL_STEP: u8 = 4;
 /// A block that changed by small steps only is still sent after this long, so a slow
 /// fade never lags visibly and a still frame always lands exactly.
 const SMALL_STEP_HOLD: Duration = Duration::from_millis(200);
+/// An unchanged block is sent again after this long, so memory recovers by itself when
+/// another program wrote its own colours.
+const REFRESH: Duration = Duration::from_secs(4);
 
 /// Firmware names whose direct colours live at 0x8100 (OpenRGB's "V2" register set).
 /// Anything else is left alone rather than guessed.
@@ -107,11 +110,42 @@ impl Ene {
     }
 }
 
-/// Read-only discovery: something answers and registers 0xA0-0xAF read back their own
-/// offset (the ENE signature).
-pub fn has_signature(bus: &dyn Smbus, address: u8) -> bool {
-    bus.read_byte(address).is_ok()
-        && (0u8..16).all(|offset| bus.read_byte_data(address, 0xA0 + offset) == Ok(offset))
+/// What discovery learned about one address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Presence {
+    /// Something answers and registers 0xA0-0xAF read back their own offset (the ENE
+    /// signature).
+    Present,
+    Absent,
+    /// A transfer timed out or failed part-way: look again later.
+    Unsure,
+    /// Another program holds the bus, so nothing can be asked right now.
+    Busy,
+}
+
+/// Read-only look at one address.
+pub fn presence(bus: &dyn Smbus, address: u8) -> Presence {
+    // Nothing at the address and one lost transfer look alike, so ask twice.
+    let answer = match bus.read_byte(address) {
+        Err(Fault::Busy) => Err(Fault::Busy),
+        Err(_) => bus.read_byte(address),
+        ok => ok,
+    };
+    match answer {
+        Ok(_) => {}
+        Err(Fault::Busy) => return Presence::Busy,
+        Err(Fault::Timeout) => return Presence::Unsure,
+        Err(_) => return Presence::Absent,
+    }
+    for offset in 0u8..16 {
+        match bus.read_byte_data(address, 0xA0 + offset) {
+            Ok(value) if value == offset => {}
+            Ok(_) => return Presence::Absent,
+            Err(Fault::Busy) => return Presence::Busy,
+            Err(_) => return Presence::Unsure,
+        }
+    }
+    Presence::Present
 }
 
 pub struct EneDram {
@@ -262,7 +296,16 @@ impl Device for EneDram {
     }
 
     fn write(&mut self, frame: &[Rgb]) -> Result<(), Fault> {
-        self.write_at(frame, Instant::now())
+        let result = self.write_at(frame, Instant::now());
+        // A failed transfer may have left half a block: send everything next time.
+        self.force |= result.is_err();
+        result
+    }
+
+    /// The bus is shared with monitoring tools, and one lost transfer says nothing about
+    /// the stick: every transfer stands on its own, so the next frame may simply try again.
+    fn recovers(&self, fault: &Fault) -> bool {
+        matches!(fault, Fault::Busy | Fault::Timeout | Fault::Io(_))
     }
 
     fn min_interval(&self) -> Duration {
@@ -310,8 +353,13 @@ impl EneDram {
                     .map(|(a, b)| a.abs_diff(*b))
                     .max()
                     .unwrap_or(0);
-                let held = now.saturating_duration_since(self.sent[block]) >= SMALL_STEP_HOLD;
-                if step == 0 || (step < SMALL_STEP && !held) {
+                let age = now.saturating_duration_since(self.sent[block]);
+                let wait = match step {
+                    0 => REFRESH,
+                    1..SMALL_STEP => SMALL_STEP_HOLD,
+                    _ => Duration::ZERO,
+                };
+                if age < wait {
                     continue;
                 }
             }
@@ -340,6 +388,7 @@ pub mod fake {
         /// Longest block the simulated firmware stores; longer ones keep only this many
         /// bytes (one worst case for old firmware).
         pub max_block: usize,
+        failing: Mutex<Option<Fault>>,
         state: Mutex<State>,
     }
 
@@ -358,6 +407,7 @@ pub mod fake {
                 leds,
                 signature: true,
                 max_block: 32,
+                failing: Mutex::default(),
                 state: Mutex::default(),
             }
         }
@@ -370,8 +420,21 @@ pub mod fake {
             *self.state.lock().unwrap().regs.get(&reg).unwrap_or(&0)
         }
 
+        /// Makes every transfer fail with `fault` until cleared.
+        pub fn fail(&self, fault: Option<Fault>) {
+            *self.failing.lock().unwrap() = fault;
+        }
+
+        /// Another program writing a register.
+        pub fn set_reg(&self, reg: u16, value: u8) {
+            self.state.lock().unwrap().regs.insert(reg, value);
+        }
+
         fn check(&self, address: u8) -> Result<(), Fault> {
             assert!(!super::super::smbus::is_protected(address));
+            if let Some(fault) = self.failing.lock().unwrap().clone() {
+                return Err(fault);
+            }
             if address == self.address {
                 Ok(())
             } else {
@@ -536,9 +599,52 @@ mod tests {
         dram.write_at(&frame, t0 + SMALL_STEP_HOLD + Duration::from_millis(40))
             .unwrap();
         assert_eq!(fake.log().len(), after_first + 2, "big step at once");
-        // Identical frames never send, however long.
-        dram.write_at(&frame, t0 + Duration::from_secs(10)).unwrap();
+        // Identical frames wait for the refresh, which repairs what others wrote.
+        let sent = t0 + SMALL_STEP_HOLD + Duration::from_millis(40);
+        dram.write_at(&frame, sent + REFRESH / 2).unwrap();
         assert_eq!(fake.log().len(), after_first + 2);
+        fake.set_reg(0x8100, 0xEE);
+        dram.write_at(&frame, sent + REFRESH).unwrap();
+        assert_eq!(fake.log().len(), after_first + 3);
+        assert_eq!(fake.reg(0x8100), to_wire([10, 200, 30])[0]);
+    }
+
+    #[test]
+    fn a_failed_transfer_keeps_the_stick_and_sends_everything_again() {
+        let fake = Arc::new(FakeEne::new(0x71, "AUDA0-E6K5-0101", 8));
+        let mut dram = open(&fake).unwrap();
+        dram.init().unwrap();
+        let frame = vec![[10u8, 20, 30]; 8];
+        dram.write(&frame).unwrap();
+        for fault in [Fault::Busy, Fault::Timeout, Fault::Io("x".into())] {
+            assert!(dram.recovers(&fault), "{fault}");
+            fake.fail(Some(fault.clone()));
+            assert_eq!(dram.write(&[[90, 90, 90]; 8]), Err(fault));
+            fake.fail(None);
+            let before = fake.log().len();
+            // Back to the colours from before the fault: still sent, since the failed
+            // transfer may have changed them.
+            dram.write(&frame).unwrap();
+            assert_eq!(fake.log().len(), before + 1);
+        }
+        assert!(!dram.recovers(&Fault::Gone));
+        assert!(!dram.recovers(&Fault::Rejected("x".into())));
+    }
+
+    #[test]
+    fn presence_tells_absent_from_busy() {
+        let fake = FakeEne::new(0x71, "AUDA0-E6K5-0101", 8);
+        assert_eq!(presence(&fake, 0x71), Presence::Present);
+        assert_eq!(presence(&fake, 0x70), Presence::Absent, "nobody answers");
+        let mut other = FakeEne::new(0x71, "AUDA0-E6K5-0101", 8);
+        other.signature = false;
+        assert_eq!(presence(&other, 0x71), Presence::Absent, "another chip");
+        fake.fail(Some(Fault::Busy));
+        assert_eq!(presence(&fake, 0x71), Presence::Busy);
+        fake.fail(Some(Fault::Timeout));
+        assert_eq!(presence(&fake, 0x71), Presence::Unsure);
+        fake.fail(None);
+        assert_eq!(presence(&fake, 0x71), Presence::Present);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 
 use crate::{
     audio, capture,
-    devices::{self, Candidate, Fault, IoMode},
+    devices::{self, Candidate, Fault, IoMode, asus_atk::BoardSwitch, smbus::BusError},
     inputs::Inputs,
     sys,
 };
@@ -18,6 +18,7 @@ use std::{
     sync::{
         Arc, Condvar, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        mpsc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -102,6 +103,59 @@ struct Report {
     info_seq: u64,
 }
 
+/// How long a worker keeps trying to write to a device that recovers by itself
+/// ([`devices::Device::recovers`]) before it is closed and reopened.
+#[derive(Default)]
+struct Patience {
+    since: Option<Instant>,
+    faults: u32,
+}
+
+impl Patience {
+    /// Another program may hold a shared bus this long (a full sensor sweep).
+    const BUSY: Duration = Duration::from_secs(10);
+    /// Failed transfers in a row that are put down to noise.
+    const FAULTS: u32 = 5;
+    /// Pause before the next try.
+    const PAUSE: Duration = Duration::from_millis(100);
+
+    fn allows(&mut self, fault: &Fault, now: Instant) -> bool {
+        let since = *self.since.get_or_insert(now);
+        if *fault != Fault::Busy {
+            self.faults += 1;
+        }
+        self.faults <= Self::FAULTS && now.duration_since(since) < Self::BUSY
+    }
+
+    fn worked(&mut self) {
+        *self = Self::default();
+    }
+
+    /// [`devices::Device::init`] with the same patience.
+    fn init(
+        &mut self,
+        device: &mut dyn devices::Device,
+        stop: impl Fn() -> bool,
+    ) -> Result<(), Fault> {
+        loop {
+            match device.init() {
+                Err(fault)
+                    if device.recovers(&fault)
+                        && self.allows(&fault, Instant::now())
+                        && !stop() =>
+                {
+                    thread::sleep(Self::PAUSE);
+                }
+                Err(fault) => return Err(fault),
+                Ok(()) => {
+                    self.worked();
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
 struct Worker {
     stop: Arc<AtomicBool>,
     report: Arc<Mutex<Report>>,
@@ -109,6 +163,7 @@ struct Worker {
     started: Instant,
     /// Backoff and layout carried over from the retry that started this worker.
     previous_backoff: Option<Duration>,
+    previous_error: String,
     previous_info: Option<DeviceInfo>,
 }
 
@@ -119,7 +174,6 @@ const HEALTHY_RUN: Duration = Duration::from_secs(60);
 struct Retry {
     due: Instant,
     backoff: Duration,
-    parked: bool,
     status: DeviceStatus,
     /// Last known layout, kept so the device stays on the studio canvas while it
     /// recovers.
@@ -148,19 +202,26 @@ fn run_worker(
         r.info_seq += 1;
     };
     set_info(&info);
-    if let Err(fault) = device.init() {
+    let stopping = || stop.load(Relaxed) || shared.stop.load(Relaxed);
+    let mut patience = Patience::default();
+    // Read before `init`: a request that arrives meanwhile still counts.
+    let mut reinit_seen = shared.reinit.load(Relaxed);
+    if let Err(fault) = patience.init(&mut *device, stopping) {
         return Some(fault);
     }
-    let mut reinit_seen = shared.reinit.load(Relaxed);
     let mut frame: Vec<Rgb> = Vec::with_capacity(info.led_count());
     let mut sent: Vec<Rgb> = Vec::new();
     let mut smoother = Smoother::default();
     let mut last_write: Option<Instant> = None;
-    let mut last_tick = Instant::now();
+    // When the previous frame was drawn, while the picture was still moving.
+    let mut last_tick: Option<Instant> = None;
+    // Start of the last frame that was written; the pace counts from here because some
+    // devices take most of their interval to accept a write.
+    let mut pace = Instant::now();
     let (mut frames, mut window_frames, mut window) = (0u64, 0u32, Instant::now());
 
     loop {
-        if stop.load(Relaxed) || shared.stop.load(Relaxed) {
+        if stopping() {
             device.release();
             return None;
         }
@@ -183,7 +244,7 @@ fn run_worker(
         let reinit = shared.reinit.load(Relaxed);
         if reinit != reinit_seen {
             reinit_seen = reinit;
-            if let Err(fault) = device.init() {
+            if let Err(fault) = patience.init(&mut *device, stopping) {
                 return Some(fault);
             }
             sent.clear();
@@ -205,20 +266,35 @@ fn run_worker(
             frame.resize(info.led_count(), [0; 3]);
         }
         drop(grid);
-        if enabled && program.needs().screen {
-            let dt = tick.duration_since(last_tick).as_secs_f32() * 1000.0;
-            smoother.apply(&mut frame, dt, scene.smoothing_ms);
-        }
+        let interval = frame_interval(device.min_interval(), info.kind, shared.saver.load(Relaxed));
+        let settled = if enabled && program.needs().screen {
+            // The first frame after a rest starts the fade instead of skipping it.
+            let dt = last_tick.map_or(interval, |t| tick.duration_since(t));
+            smoother.apply(&mut frame, dt.as_secs_f32() * 1000.0, scene.smoothing_ms)
+        } else {
+            smoother.reset();
+            true
+        };
         chroma_core::apply_part_output(&info, &settings, &mut frame);
-        last_tick = tick;
+        // At rest nothing changes until a new scene, screen grid, key press or sound,
+        // and each of those wakes the worker.
+        let moving = animated || !settled;
+        last_tick = moving.then_some(tick);
 
         let due = last_write.is_none_or(|t| t.elapsed() >= KEEPALIVE);
         if frame != sent || due {
             if let Err(fault) = device.write(&frame) {
+                if device.recovers(&fault) && patience.allows(&fault, Instant::now()) {
+                    sent.clear();
+                    thread::sleep(Patience::PAUSE);
+                    continue;
+                }
                 return Some(fault);
             }
+            patience.worked();
             sent.clone_from(&frame);
             last_write = Some(Instant::now());
+            pace = tick;
             frames += 1;
             window_frames += 1;
         }
@@ -236,20 +312,55 @@ fn run_worker(
             window = Instant::now();
         }
 
-        if animated {
-            let interval =
-                frame_interval(device.min_interval(), info.kind, shared.saver.load(Relaxed));
-            let next = tick + interval;
-            let now = Instant::now();
-            if next > now {
-                thread::sleep(next - now);
-            }
+        let next = if moving {
+            tick + interval
         } else {
             let until_keepalive =
                 KEEPALIVE.saturating_sub(last_write.map_or(KEEPALIVE, |t| t.elapsed()));
             shared.wait_change(generation, until_keepalive.max(Duration::from_millis(5)));
-        }
+            // Changes in quick succession (a dragged slider, a video) keep the pace too.
+            pace + interval
+        };
+        thread::sleep(next.saturating_duration_since(Instant::now()));
     }
+}
+
+/// Further looks for memory while the bus is too busy or its driver not up yet: after
+/// 5 s, doubling to a minute. Scans for other reasons do not count.
+#[derive(Default)]
+struct MemoryRetry {
+    tries: u32,
+    due: Option<Instant>,
+}
+
+impl MemoryRetry {
+    /// Failed looks after which the user is told.
+    const WARN_AFTER: u32 = 5;
+    /// Looks after which only a device change or resume starts another one.
+    const TRIES: u32 = 20;
+
+    /// Called after every scan. Returns true once, when it is time to tell the user.
+    fn scanned(&mut self, pending: bool, now: Instant) -> bool {
+        if !pending {
+            *self = Self::default();
+            return false;
+        }
+        match self.due {
+            Some(due) if now < due => return false,
+            Some(_) => self.tries += 1,
+            None if self.tries >= Self::TRIES => return false,
+            None => {}
+        }
+        let wait = Duration::from_secs(5 << self.tries.min(4)).min(Duration::from_secs(60));
+        self.due = (self.tries < Self::TRIES).then(|| now + wait);
+        self.tries == Self::WARN_AFTER
+    }
+}
+
+const MEMORY_OFF: &str = "Memory lighting is off: ";
+
+fn memory_off(why: &str) -> String {
+    format!("{MEMORY_OFF}{why}")
 }
 
 fn fault_state(fault: &Fault) -> DeviceState {
@@ -265,6 +376,9 @@ fn next_backoff(fault: &Fault, previous: Option<Duration>) -> Duration {
     let (start, cap) = match fault {
         Fault::Busy => (Duration::from_secs(2), Duration::from_secs(30)),
         Fault::Gone => (Duration::from_secs(2), Duration::from_secs(10)),
+        // Usually a firmware or model this version does not know, but a reply lost while
+        // the device was starting looks the same, so it is asked again now and then.
+        Fault::Rejected(_) => (Duration::from_secs(30), Duration::from_secs(600)),
         _ => (Duration::from_millis(250), Duration::from_secs(8)),
     };
     previous.map_or(start, |p| (p * 2).clamp(start, cap))
@@ -286,6 +400,8 @@ pub struct Engine {
     /// Automation from the agent, composed over `user` (ADR-016).
     overlay: Override,
     experimental: bool,
+    /// Result of the motherboard switch check that runs beside the start.
+    board: Option<mpsc::Receiver<Result<BoardSwitch, String>>>,
 }
 
 pub fn run(opts: Options) -> i32 {
@@ -311,13 +427,15 @@ pub fn run(opts: Options) -> i32 {
 impl Engine {
     fn new(opts: Options, log: sys::Log) -> std::io::Result<Self> {
         let mut warnings = Vec::new();
-        match (opts.mode == IoMode::Hardware)
-            .then(devices::memory_bus)
-            .unwrap_or(Err(None))
-        {
-            Ok(bus) => log.write(&format!("memory lighting bus: {bus}")),
-            Err(Some(why)) => warnings.push(why),
-            Err(None) => {}
+        if opts.mode == IoMode::Hardware {
+            match devices::memory_bus() {
+                Ok(bus) => log.write(&format!("memory lighting bus: {bus}")),
+                Err(BusError::Unavailable(why)) => warnings.push(memory_off(&why)),
+                Err(BusError::Transient(why)) => {
+                    log.write(&format!("memory lighting bus not ready: {why}"))
+                }
+                Err(BusError::Absent) => {}
+            }
         }
         let loaded = chroma_core::load();
         // Unreadable settings must not switch the board on against the user's choice.
@@ -328,17 +446,10 @@ impl Engine {
             ));
             Config::default()
         });
-        if opts.mode == IoMode::Hardware && board_switch {
-            // Armoury Crate can leave the board's RGB power switch off, which keeps the
-            // logo and every header dark for any program. Only ever switched on.
-            match devices::asus_atk::ensure_board_lighting() {
-                Ok(devices::asus_atk::BoardSwitch::TurnedOn) => {
-                    log.write("motherboard RGB LED switch was off; turned it on")
-                }
-                Ok(devices::asus_atk::BoardSwitch::On) => {}
-                Err(why) => log.write(&format!("motherboard RGB LED switch: {why}")),
-            }
-        }
+        // Armoury Crate can leave the board's RGB power switch off, which keeps the logo
+        // and every header dark for any program. Only ever switched on.
+        let board = (opts.mode == IoMode::Hardware && board_switch)
+            .then(devices::asus_atk::ensure_in_background);
         let mut scene = cfg.scene.clone();
         if let Some(effect) = opts.effect {
             scene.effect = effect;
@@ -371,7 +482,44 @@ impl Engine {
             user: (cfg.scene, cfg.enabled),
             overlay: Override::default(),
             experimental: cfg.experimental_devices,
+            board,
         })
+    }
+
+    /// Handles the motherboard switch check once it has finished.
+    fn check_board(&mut self) {
+        let Some(Ok(result)) = self.board.as_ref().map(|rx| rx.try_recv()) else {
+            return;
+        };
+        self.board = None;
+        match result {
+            Ok(BoardSwitch::TurnedOn) => {
+                self.log
+                    .write("motherboard RGB LED switch was off; turned it on");
+                // The controller was without power: enter direct mode again.
+                self.shared.reinit.fetch_add(1, Relaxed);
+                self.shared.notify();
+            }
+            Ok(BoardSwitch::On) => {}
+            Err(why) => self
+                .log
+                .write(&format!("motherboard RGB LED switch: {why}")),
+        }
+    }
+
+    /// Takes the newest screen grid (`None`: no fresh one) and wakes the workers when
+    /// the picture differs.
+    fn set_grid(&self, cells: Option<&[Rgb]>) {
+        let cells = cells.unwrap_or_default();
+        if self.shared.grid.read().unwrap().as_slice() == cells {
+            return;
+        }
+        {
+            let mut grid = self.shared.grid.write().unwrap();
+            grid.clear();
+            grid.extend_from_slice(cells);
+        }
+        self.shared.notify();
     }
 
     /// Publishes the user's scene with any override composed over it.
@@ -425,6 +573,8 @@ impl Engine {
                 Event::open(ipc::EVENT_STOP)?,
                 Event::open(ipc::EVENT_RESCAN)?,
                 Event::open(ipc::EVENT_RECOVER)?,
+                Event::open(ipc::EVENT_GRID)?,
+                Event::open(ipc::EVENT_AUDIO)?,
             ])
         })();
         let channels = (|| -> std::io::Result<_> {
@@ -471,7 +621,6 @@ impl Engine {
 
         let mut supervisor = capture::Supervisor::new();
         let mut music = audio::Supervisor::new();
-        let mut was_silent = true;
         let mut meter = sys::Meter::new();
         let mut displays = capture::displays();
         let mut displays_at = Instant::now();
@@ -481,28 +630,28 @@ impl Engine {
         let mut last_meter = Instant::now();
         let mut studio_checked = Instant::now() - Duration::from_secs(1);
         let mut studio_open = false;
-        let mut grid_live = false;
-        let [wake, stop, rescan, recover] = &events;
+        let mut memory = MemoryRetry::default();
+        let mut heard = chroma_core::effect::Audio::default();
+        // Any message may come from someone waiting for a status (`--status`).
+        let mut status_wanted = false;
+        let [wake, stop, rescan, recover, new_grid, new_audio] = &events;
 
         loop {
             let enabled = self.shared.enabled.load(Relaxed);
             let needs = self.shared.program.read().unwrap().needs();
             let screen = enabled && needs.screen;
             let listening = enabled && needs.audio;
-            let mut timeout = Duration::from_millis(if screen || listening {
-                16
-            } else if studio_open {
+            // The helpers signal new pixels and levels, so this only paces housekeeping;
+            // it stays well below the age at which a helper counts as stale.
+            let mut timeout = Duration::from_millis(if studio_open {
                 100
+            } else if screen || listening {
+                250
             } else {
                 1000
             });
-            let pending = self
-                .retries
-                .values()
-                .filter(|r| !r.parked)
-                .map(|r| r.due)
-                .chain(rescan_at)
-                .min();
+            let retries = self.retries.values().map(|r| r.due);
+            let pending = retries.chain(rescan_at).chain(memory.due).min();
             if let Some(due) = pending {
                 timeout = timeout.min(due.saturating_duration_since(Instant::now()));
             }
@@ -514,17 +663,20 @@ impl Engine {
                 recover,
                 &inputs.input_event,
                 &inputs.override_event,
+                new_grid,
+                new_audio,
             ];
             match Event::wait_any(&waits, timeout.as_millis() as u32) {
                 // Control and inputs are polled below on every pass, so a read that lost
                 // the lock race is picked up on the next one.
-                Some(0) => {}
+                Some(0) => status_wanted = true,
                 Some(1) => break,
                 Some(2) => {
                     let due = Instant::now() + RESCAN_DEBOUNCE;
                     rescan_at = Some(rescan_at.map_or(due, |r| r.min(due)));
+                    memory = MemoryRetry::default();
+                    devices::look_for_memory_again();
                     for retry in self.retries.values_mut() {
-                        retry.parked = false;
                         retry.due = retry.due.min(due);
                     }
                 }
@@ -533,10 +685,11 @@ impl Engine {
                     self.shared.reinit.fetch_add(1, Relaxed);
                     self.shared.notify();
                     for retry in self.retries.values_mut() {
-                        retry.parked = false;
                         retry.due = Instant::now();
                     }
                     rescan_at = Some(Instant::now());
+                    memory = MemoryRetry::default();
+                    devices::look_for_memory_again();
                     supervisor.restart();
                     music.restart();
                 }
@@ -577,15 +730,28 @@ impl Engine {
                 self.set_inputs(Some(keys), None);
                 self.shared.notify();
             }
+            self.check_board();
             self.reap();
-            let retry_due = self
+            let mut due = self
                 .retries
                 .values()
-                .any(|r| !r.parked && r.due <= Instant::now());
-            if rescan_at.is_some_and(|r| r <= Instant::now()) || retry_due {
+                .map(|r| r.due)
+                .chain(rescan_at)
+                .chain(memory.due);
+            if due.any(|at| at <= Instant::now()) {
                 rescan_at = None;
                 if !self.rescan() {
                     rescan_at = Some(Instant::now() + Duration::from_secs(2));
+                }
+                let pending = devices::memory_pending();
+                if memory.scanned(pending, Instant::now())
+                    && let Err(BusError::Transient(why)) = devices::memory_bus()
+                {
+                    self.warnings.retain(|w| !w.starts_with(MEMORY_OFF));
+                    self.warn(memory_off(&why));
+                }
+                if self.opts.mode == IoMode::Hardware && devices::memory_bus().is_ok() {
+                    self.warnings.retain(|w| !w.starts_with(MEMORY_OFF));
                 }
             }
 
@@ -600,32 +766,19 @@ impl Engine {
                 .then_some(scene.display);
             supervisor.want(wanted);
             music.want(listening && any_active);
-            let levels = music.poll();
-            let silent = levels.is_none_or(|a| a.level <= 0.0 && a.beat_ms == 0);
-            if levels.is_some() || !was_silent {
-                self.set_inputs(None, Some(levels.unwrap_or_default()));
-                if was_silent && !silent {
-                    self.shared.notify();
-                }
+            // Any change wakes the workers: one may have come to rest at the end of the
+            // last beat a moment before the music goes on.
+            let levels = music.poll().unwrap_or_default();
+            if levels != heard {
+                heard = levels;
+                self.set_inputs(None, Some(levels));
+                self.shared.notify();
             }
-            was_silent = silent;
             inputs.publish_needs(NeedsMsg {
                 keys: enabled && needs.keys,
                 audio: listening,
             });
-            match supervisor.poll() {
-                Some(cells) => {
-                    let mut grid = self.shared.grid.write().unwrap();
-                    grid.clear();
-                    grid.extend_from_slice(cells);
-                    grid_live = true;
-                }
-                None if grid_live => {
-                    self.shared.grid.write().unwrap().clear();
-                    grid_live = false;
-                }
-                None => {}
-            }
+            self.set_grid(supervisor.poll());
 
             if self.inventory_dirty {
                 self.collect_inventory();
@@ -638,7 +791,9 @@ impl Engine {
                 studio_open = ipc::studio_open();
                 studio_checked = Instant::now();
             }
-            if studio_open && last_status.elapsed() >= Duration::from_millis(100) {
+            if (studio_open || status_wanted) && last_status.elapsed() >= Duration::from_millis(100)
+            {
+                status_wanted = false;
                 if last_meter.elapsed() >= Duration::from_secs(1) {
                     meter.sample();
                     last_meter = Instant::now();
@@ -699,14 +854,16 @@ impl Engine {
                 .filter(|_| worker.started.elapsed() < HEALTHY_RUN);
             let previous_info = worker.previous_info;
             let backoff = next_backoff(&fault, previous);
-            self.log
-                .write(&format!("{key}: {fault}; retry in {backoff:?}"));
+            // Once the backoff stopped growing, the same line again says nothing new.
+            if previous != Some(backoff) || worker.previous_error != status.error {
+                self.log
+                    .write(&format!("{key}: {fault}; retry in {backoff:?}"));
+            }
             self.retries.insert(
                 key,
                 Retry {
                     due: Instant::now() + backoff,
                     backoff,
-                    parked: matches!(fault, Fault::Rejected(_)),
                     status,
                     info: info.or(previous_info),
                 },
@@ -764,7 +921,7 @@ impl Engine {
             if self
                 .retries
                 .get(&key)
-                .is_some_and(|r| r.parked || r.due > Instant::now())
+                .is_some_and(|r| r.due > Instant::now())
             {
                 continue;
             }
@@ -805,6 +962,10 @@ impl Engine {
                         handle,
                         started: Instant::now(),
                         previous_backoff: retry.as_ref().map(|r| r.backoff),
+                        previous_error: retry
+                            .as_ref()
+                            .map(|r| r.status.error.clone())
+                            .unwrap_or_default(),
                         previous_info: retry.and_then(|r| r.info),
                     },
                 );
@@ -919,8 +1080,10 @@ pub fn probe(mode: IoMode) -> i32 {
         }
         match devices::memory_bus() {
             Ok(bus) => println!("memory lighting bus: {bus}"),
-            Err(Some(why)) => println!("{why}"),
-            Err(None) => {}
+            Err(BusError::Unavailable(why) | BusError::Transient(why)) => {
+                println!("{}", memory_off(&why))
+            }
+            Err(BusError::Absent) => {}
         }
     }
     // Experimental rows are probed only when the user turned them on (ADR-024).
@@ -982,6 +1145,54 @@ mod tests {
             next_backoff(&io, Some(Duration::from_secs(60))),
             Duration::from_secs(8)
         );
+        let rejected = Fault::Rejected("no reply".into());
+        assert_eq!(next_backoff(&rejected, None), Duration::from_secs(30));
+        assert_eq!(
+            next_backoff(&rejected, Some(Duration::from_secs(400))),
+            Duration::from_secs(600)
+        );
+    }
+
+    #[test]
+    fn memory_is_looked_for_on_its_own_schedule() {
+        let mut m = MemoryRetry::default();
+        let t0 = Instant::now();
+        assert!(!m.scanned(true, t0));
+        assert_eq!(m.due, Some(t0 + Duration::from_secs(5)));
+        // Scans for another device in between change nothing.
+        for ms in [250, 750, 1750] {
+            assert!(!m.scanned(true, t0 + Duration::from_millis(ms)));
+        }
+        assert_eq!((m.tries, m.due), (0, Some(t0 + Duration::from_secs(5))));
+        let (mut told, mut waits) = (0, Vec::new());
+        while let Some(due) = m.due {
+            told += u32::from(m.scanned(true, due));
+            waits.extend(m.due.map(|next| (next - due).as_secs()));
+        }
+        assert_eq!(told, 1);
+        assert_eq!(waits.len() as u32, MemoryRetry::TRIES - 1);
+        assert_eq!(waits[..5], [10, 20, 40, 60, 60]);
+        assert!(!m.scanned(true, t0) && m.due.is_none(), "given up");
+        // An answer, or a fresh start after a device change, begins again.
+        assert!(!m.scanned(false, t0));
+        assert_eq!(m.tries, 0);
+    }
+
+    #[test]
+    fn patience_covers_a_busy_bus_and_a_few_lost_transfers() {
+        let t0 = Instant::now();
+        let mut p = Patience::default();
+        for s in 0..10 {
+            assert!(p.allows(&Fault::Busy, t0 + Duration::from_secs(s)), "{s} s");
+        }
+        assert!(!p.allows(&Fault::Busy, t0 + Patience::BUSY));
+        p.worked();
+        assert!(p.allows(&Fault::Busy, t0 + Patience::BUSY), "starts over");
+        p.worked();
+        for _ in 0..Patience::FAULTS {
+            assert!(p.allows(&Fault::Timeout, t0));
+        }
+        assert!(!p.allows(&Fault::Timeout, t0));
     }
 
     #[test]

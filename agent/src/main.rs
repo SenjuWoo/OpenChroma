@@ -25,7 +25,10 @@ use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM},
     System::{
         LibraryLoader::GetModuleHandleW,
-        Power::{POWERBROADCAST_SETTING, RegisterPowerSettingNotification},
+        Power::{
+            CallNtPowerInformation, ES_DISPLAY_REQUIRED, POWERBROADCAST_SETTING,
+            RegisterPowerSettingNotification, SystemExecutionState,
+        },
         RemoteDesktop::WTSRegisterSessionNotification,
         SystemInformation::GetTickCount,
         SystemServices::GUID_CONSOLE_DISPLAY_STATE,
@@ -88,7 +91,13 @@ struct Agent {
     engine_alive: bool,
     scratch: Vec<u8>,
     last_tick: Instant,
+    /// When a program last kept the display on.
+    display_held: Option<Instant>,
+    hotkeys_tried: Instant,
 }
+
+/// How often shortcuts another program had taken are tried again.
+const HOTKEY_RETRY: Duration = Duration::from_secs(30);
 
 thread_local!(static AGENT: RefCell<Option<Agent>> = const { RefCell::new(None) });
 
@@ -121,6 +130,8 @@ impl Agent {
             engine_alive: false,
             scratch: Vec::with_capacity(4096),
             last_tick: Instant::now(),
+            display_held: None,
+            hotkeys_tried: Instant::now(),
         })
     }
 
@@ -146,6 +157,7 @@ impl Agent {
     }
 
     fn bind_hotkeys(&mut self) {
+        self.hotkeys_tried = Instant::now();
         for (id, _) in self.bound.drain(..) {
             unsafe { UnregisterHotKey(self.hwnd, id) };
         }
@@ -213,9 +225,18 @@ impl Agent {
     fn tick(&mut self) {
         self.last_tick = Instant::now();
         self.reload(false);
+        if !self.failed.is_empty() && self.hotkeys_tried.elapsed() >= HOTKEY_RETRY {
+            self.bind_hotkeys();
+        }
         self.engine_alive = ipc::engine_running();
         self.refresh_tray(false);
-        self.session.idle_secs = idle_secs();
+        if self.cfg.app.idle_minutes > 0 && display_held_on() {
+            self.display_held = Some(self.last_tick);
+        }
+        self.session.idle_secs = automation::idle_secs(
+            input_idle_secs(),
+            self.display_held.map(|at| at.elapsed().as_secs()),
+        );
         self.update_override();
         self.update_capture();
         self.publish_status();
@@ -332,7 +353,7 @@ impl Agent {
 }
 
 /// Seconds since the last keyboard or mouse input in this session.
-fn idle_secs() -> u64 {
+fn input_idle_secs() -> u64 {
     let mut info = LASTINPUTINFO {
         cbSize: size_of::<LASTINPUTINFO>() as u32,
         dwTime: 0,
@@ -341,6 +362,23 @@ fn idle_secs() -> u64 {
         return 0;
     }
     u64::from(unsafe { GetTickCount() }.wrapping_sub(info.dwTime)) / 1000
+}
+
+/// Whether any program currently asks Windows to keep the display on. The flags are the
+/// system-wide sum of all requests; which program asked is neither known nor needed.
+fn display_held_on() -> bool {
+    let mut state = 0u32;
+    // SAFETY: the output buffer is one u32, as SystemExecutionState expects.
+    let status = unsafe {
+        CallNtPowerInformation(
+            SystemExecutionState,
+            std::ptr::null(),
+            0,
+            (&mut state as *mut u32).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    status == 0 && state & ES_DISPLAY_REQUIRED != 0
 }
 
 /// Lowercase file name of the process owning `hwnd`. Never logged or stored.
@@ -432,7 +470,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_WTSSESSION_CHANGE => {
             with_agent(|a| {
                 match wparam {
-                    WTS_SESSION_LOCK => a.session.locked = true,
+                    WTS_SESSION_LOCK => {
+                        a.session.locked = true;
+                        a.capture.forget_held();
+                    }
                     WTS_SESSION_UNLOCK => a.session.locked = false,
                     _ => return,
                 }
@@ -609,5 +650,22 @@ fn run(home: PathBuf, home_arg: Option<String>) -> i32 {
         if with_agent(|a| a.last_tick.elapsed() >= Duration::from_secs(2)).unwrap_or(false) {
             with_agent(Agent::tick);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// `cargo test -p chroma-agent -- --ignored live_display --nocapture`
+    #[test]
+    #[ignore = "reads the live system"]
+    fn live_display_request_is_seen() {
+        use windows_sys::Win32::System::Power::{
+            ES_CONTINUOUS, ES_DISPLAY_REQUIRED, SetThreadExecutionState,
+        };
+        println!("before: {}", super::display_held_on());
+        unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED) };
+        assert!(super::display_held_on());
+        unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+        println!("after: {}", super::display_held_on());
     }
 }

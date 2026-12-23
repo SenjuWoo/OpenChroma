@@ -83,6 +83,12 @@ impl Capture {
         }
     }
 
+    /// Forgets which keys are down. The lock screen swallows key-ups (Win+L), and a key
+    /// still counted as held would have its next press dropped as a repeat.
+    pub fn forget_held(&mut self) {
+        self.held.clear();
+    }
+
     /// Handles `WM_INPUT`.
     pub fn on_input(&mut self, lparam: isize) {
         let mut raw: RAWINPUT = unsafe { std::mem::zeroed() };

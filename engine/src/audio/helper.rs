@@ -6,7 +6,7 @@ use super::analysis::{Analyzer, WINDOW};
 use super::loopback::{self, Endpoints, Loopback};
 use chroma_core::{
     Audio,
-    bus::Channel,
+    bus::{Channel, Event},
     ipc::{self, AudioFrame, AudioState},
     now_ms,
 };
@@ -76,6 +76,9 @@ fn advance(due: Instant, period: Duration, now: Instant) -> Instant {
 /// Loopback source, analysis and the outgoing channel.
 struct Helper {
     channel: Channel,
+    changed: Option<Event>,
+    /// Levels the engine was last woken for.
+    signalled: Option<Audio>,
     bytes: Vec<u8>,
     com: bool,
     endpoints: Option<Endpoints>,
@@ -92,6 +95,8 @@ impl Helper {
     fn new(channel: Channel, now: Instant) -> Self {
         Self {
             channel,
+            changed: Event::open(ipc::EVENT_AUDIO).ok(),
+            signalled: None,
             bytes: Vec::with_capacity(AudioFrame::BYTES),
             com: false,
             endpoints: None,
@@ -202,6 +207,15 @@ impl Helper {
         };
         frame.encode(&mut self.bytes);
         // A busy channel (reader mid-copy) only delays this frame to the next one.
-        let _ = self.channel.write(&self.bytes);
+        if self.channel.write(&self.bytes).is_err() {
+            return;
+        }
+        // Silence repeats the same frame: the engine reads that on its own slow poll.
+        if self.signalled != Some(audio) {
+            self.signalled = Some(audio);
+            if let Some(event) = &self.changed {
+                event.set();
+            }
+        }
     }
 }

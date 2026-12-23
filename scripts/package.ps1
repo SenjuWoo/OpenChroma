@@ -7,7 +7,12 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
 $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
-if (-not $NoBuild) { cargo build --workspace --release --locked; if ($LASTEXITCODE) { exit $LASTEXITCODE } }
+# Compiler paths (panic locations) would carry the builder's home folder into public files.
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+$remap = @(@($env:USERPROFILE, '~'), @($cargoHome, 'cargo'), @($root, 'openchroma')) |
+    ForEach-Object { "'--remap-path-prefix=$($_[0])=$($_[1])'" }
+$flags = "target.x86_64-pc-windows-msvc.rustflags=[$($remap -join ',')]"
+if (-not $NoBuild) { cargo build --workspace --release --locked --config $flags; if ($LASTEXITCODE) { exit $LASTEXITCODE } }
 $name = "OpenChroma-$version-win64"
 $stage = Join-Path $root "dist\$name"
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
@@ -43,11 +48,21 @@ foreach ($f in $files) {
 }
 $w.Dispose()
 $env:OPENCHROMA_PAYLOAD = $payload
-try { cargo build -p chroma-setup --release --locked; if ($LASTEXITCODE) { exit $LASTEXITCODE } }
+try { cargo build -p chroma-setup --release --locked --config $flags; if ($LASTEXITCODE) { exit $LASTEXITCODE } }
 finally { Remove-Item Env:OPENCHROMA_PAYLOAD }
 $setup = Join-Path $root "dist\OpenChroma-Setup-$version.exe"
 Copy-Item target\release\openchroma-setup.exe $setup -Force
 Remove-Item $stage -Recurse -Force
+
+# These files go public: none may carry a path of the PC that built them.
+foreach ($exe in 'OpenChroma', 'openchroma-engine', 'openchroma-agent', 'openchroma-setup') {
+    $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes("$root\target\release\$exe.exe"))
+    foreach ($path in $env:USERPROFILE, $cargoHome, $root) {
+        if ($text.Contains($path, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "$exe.exe contains the local path $path (built without the path remapping? run without -NoBuild)"
+        }
+    }
+}
 
 # Only the current version stays in dist\.
 Get-ChildItem dist -File | Where-Object {

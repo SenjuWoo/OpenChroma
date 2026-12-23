@@ -14,6 +14,13 @@ pub struct State {
     pub foreground: Option<String>,
 }
 
+/// Seconds of idleness that count: since the last input, or since a program last asked
+/// Windows to keep the display on (a playing video, a game with a controller), whichever
+/// is more recent. Windows' own display timer works the same way.
+pub fn idle_secs(since_input: u64, since_display_held: Option<u64>) -> u64 {
+    since_display_held.map_or(since_input, |held| since_input.min(held))
+}
+
 /// Brightness factor while idle with the Dim action.
 pub const IDLE_DIM: f32 = 0.25;
 
@@ -145,6 +152,14 @@ mod tests {
             ..State::default()
         };
         assert!(!resolve(&state, &active).is_active());
+    }
+
+    #[test]
+    fn a_playing_video_is_not_idle() {
+        assert_eq!(idle_secs(900, None), 900);
+        assert_eq!(idle_secs(900, Some(0)), 0, "playing");
+        assert_eq!(idle_secs(900, Some(40)), 40, "ended 40 s ago");
+        assert_eq!(idle_secs(5, Some(40)), 5, "input since then");
     }
 
     #[test]

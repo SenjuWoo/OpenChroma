@@ -26,7 +26,7 @@ pub(crate) mod supervisor;
 
 use chroma_core::{
     GRID_CELLS, Rgb,
-    bus::Instance,
+    bus::{Event, Instance},
     ipc::{self, CaptureState, GridFrame, ROLE_CAPTURE},
 };
 use helper::Fault;
@@ -66,6 +66,8 @@ pub fn run_helper(display: usize) -> i32 {
     };
     let host = ProcessHost {
         channel,
+        changed: Event::open(ipc::EVENT_GRID).ok(),
+        signalled: None,
         bytes: Vec::with_capacity(GridFrame::BYTES),
     };
     helper::Worker::new(dxgi::Dxgi::default(), host, display).run()
@@ -75,6 +77,9 @@ pub fn run_helper(display: usize) -> i32 {
 /// shared-memory grid channel.
 struct ProcessHost {
     channel: chroma_core::bus::Channel,
+    changed: Option<Event>,
+    /// Frame count and state the engine was last woken for.
+    signalled: Option<(u64, CaptureState)>,
     bytes: Vec<u8>,
 }
 
@@ -94,7 +99,17 @@ impl helper::Host for ProcessHost {
     fn publish(&mut self, frame: &GridFrame, fault: Option<Fault>) {
         encode(frame, fault, &mut self.bytes);
         // A busy channel (engine mid-read) only delays this heartbeat to the next one.
-        let _ = self.channel.write(&self.bytes);
+        if self.channel.write(&self.bytes).is_err() {
+            return;
+        }
+        // Wake the engine for news only; heartbeats are read on its own slow poll.
+        let news = Some((frame.frame, frame.state));
+        if self.signalled != news {
+            self.signalled = news;
+            if let Some(event) = &self.changed {
+                event.set();
+            }
+        }
     }
 }
 

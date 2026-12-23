@@ -625,7 +625,7 @@ impl Studio {
     }
 
     /// Banner shown while automation changes the lighting (ADR-016 item 4).
-    fn override_banner(&mut self, ctx: &egui::Context) {
+    fn override_banner(&mut self, ui: &mut egui::Ui) {
         let reason = self
             .status
             .as_ref()
@@ -634,8 +634,8 @@ impl Studio {
         if reason.is_empty() || !self.engine_alive {
             return;
         }
-        egui::TopBottomPanel::top("override")
-            .exact_height(34.0)
+        egui::Panel::top("override")
+            .exact_size(34.0)
             .show_separator_line(false)
             .frame(Frame::new().fill(desk::RAISED).inner_margin(Margin {
                 left: 22,
@@ -643,7 +643,7 @@ impl Studio {
                 top: 6,
                 bottom: 6,
             }))
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.label(
                         egui::RichText::new(format!(
@@ -669,6 +669,8 @@ impl Studio {
 
     pub fn changed(&mut self) {
         self.revision += 1;
+        // Now rather than at the delayed save: a tray command in between reads all profiles.
+        profiles::sync_active(&mut self.cfg);
         self.send();
         self.save.touch(Instant::now());
     }
@@ -866,9 +868,9 @@ impl Studio {
     // ---------------------------------------------------------------------------------
     // Top bar.
 
-    fn top_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("top")
-            .exact_height(64.0)
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("top")
+            .exact_size(64.0)
             .show_separator_line(false)
             .frame(Frame::new().fill(BG).inner_margin(Margin {
                 left: 22,
@@ -876,7 +878,7 @@ impl Studio {
                 top: 14,
                 bottom: 10,
             }))
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     let (rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
                     desk::logo(ui.painter(), rect.center(), 10.5);
@@ -1217,7 +1219,7 @@ impl Studio {
     // ---------------------------------------------------------------------------------
     // Centre: header, banner, canvas and devices.
 
-    fn center(&mut self, ctx: &egui::Context, t: f32) {
+    fn center(&mut self, ui: &mut egui::Ui, t: f32) {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG).inner_margin(Margin {
                 left: 22,
@@ -1225,7 +1227,7 @@ impl Studio {
                 top: 4,
                 bottom: 18,
             }))
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
@@ -1319,7 +1321,7 @@ impl Studio {
 
     fn canvas(&mut self, ui: &mut egui::Ui, rect: Rect, t: f32) {
         let ctx = ui.ctx().clone();
-        let resp = ui.interact(rect, Id::new("desk-canvas"), Sense::click_and_drag());
+        let resp = ui.interact(rect, Id::unique("desk-canvas"), Sense::click_and_drag());
         let frac = |p: Pos2| {
             [
                 (p.x - rect.left()) / rect.width(),
@@ -1520,7 +1522,7 @@ impl Studio {
             }
         }
         if let Some((d, p)) = self.selected_idx()
-            && !ctx.wants_keyboard_input()
+            && !ctx.egui_wants_keyboard_input()
             && self.drawer.is_none()
         {
             let (dx, dy, rot, esc, shift) = ctx.input(|i| {
@@ -1627,10 +1629,13 @@ impl Studio {
                 .unwrap_or(&[]);
             let (center, size, angle) = painter_for(self, d, p);
             let key = &self.keys[d][p];
-            let hover =
-                ctx.animate_bool_with_time(Id::new(("hover", key)), hovered == Some((d, p)), 0.12);
+            let hover = ctx.animate_bool_with_time(
+                Id::unique(("hover", key)),
+                hovered == Some((d, p)),
+                0.12,
+            );
             let select =
-                ctx.animate_bool_with_time(Id::new(("sel", key)), sel == Some((d, p)), 0.16);
+                ctx.animate_bool_with_time(Id::unique(("sel", key)), sel == Some((d, p)), 0.16);
             let on = scene.devices.get(&dev.key).is_none_or(|s| s.enabled);
             views.push((
                 d,
@@ -1711,7 +1716,7 @@ impl Studio {
             let k = v.select;
             let h = v.rotate_handle();
             painter.line_segment([v.top_mid(), h], desk::line(1.2, alpha(MINT, 0.6 * k)));
-            let hot = ctx.animate_bool_responsive(Id::new("rot-handle"), over_handle);
+            let hot = ctx.animate_bool_responsive(Id::unique("rot-handle"), over_handle);
             painter.circle_filled(h, 6.0 + hot * 1.5, alpha(desk::BG, k));
             painter.circle_stroke(h, 6.0 + hot * 1.5, desk::line(1.6, alpha(MINT, k)));
         }
@@ -1934,12 +1939,19 @@ impl Studio {
     }
 
     fn schedule_repaint(&mut self, ctx: &egui::Context, now: Instant) {
-        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let (minimized, focused) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.minimized.unwrap_or(false), v.focused.unwrap_or(true))
+        });
         let animated = self.cfg.enabled && !self.cfg.scene.programs().is_static();
         let after = if minimized {
             Duration::from_secs(1)
-        } else if animated || self.animating || self.conflicts.closing() {
+        } else if self.animating || self.conflicts.closing() || (animated && focused) {
             Duration::from_micros(16_600)
+        } else if animated {
+            // Another window is in front: half the rate keeps the preview alive for half
+            // the work. Input still repaints at once.
+            Duration::from_micros(33_200)
         } else {
             Duration::from_millis(500)
         };
@@ -2023,7 +2035,7 @@ pub fn model_title(dev: &DeviceInfo) -> String {
 
 /// Floating label near the pointer, painted on the tooltip layer.
 pub fn tooltip(ctx: &egui::Context, pos: Pos2, title: &str, sub: &str) {
-    let painter = ctx.layer_painter(egui::LayerId::new(Order::Tooltip, Id::new("desk-tip")));
+    let painter = ctx.layer_painter(egui::LayerId::new(Order::Tooltip, Id::unique("desk-tip")));
     let t = painter.layout_no_wrap(title.to_string(), desk::strong(13.0), TEXT);
     let s = painter.layout_no_wrap(sub.to_string(), desk::regular(12.0), MUTED);
     let size = vec2(
@@ -2047,9 +2059,10 @@ pub fn tooltip(ctx: &egui::Context, pos: Pos2, title: &str, sub: &str) {
 }
 
 impl eframe::App for Studio {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    /// Everything that is not drawing. Also runs while the window is minimized, when
+    /// `ui` does not.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = Instant::now();
-        let t = effect_time();
         self.animating = false;
         self.retry_settings(now);
         self.poll_jobs();
@@ -2086,19 +2099,28 @@ impl eframe::App for Studio {
         {
             self.paint = None;
         }
-        self.render_leds(t);
-        self.top_bar(ctx);
-        self.override_banner(ctx);
-        self.inspector(ctx, t);
-        self.center(ctx, t);
-        self.library_drop(ctx);
-        self.drawers(ctx);
-        self.first_run(ctx);
-        self.show_toasts(ctx, now);
         if self.save.take_due(now) {
             self.persist();
         }
-        self.schedule_repaint(ctx, now);
+        if ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
+            self.schedule_repaint(ctx, now);
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let now = Instant::now();
+        let t = effect_time();
+        let ctx = ui.ctx().clone();
+        self.render_leds(t);
+        self.top_bar(ui);
+        self.override_banner(ui);
+        self.inspector(ui, t);
+        self.center(ui, t);
+        self.library_drop(&ctx);
+        self.drawers(&ctx);
+        self.first_run(&ctx);
+        self.show_toasts(&ctx, now);
+        self.schedule_repaint(&ctx, now);
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {

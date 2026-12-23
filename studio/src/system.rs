@@ -225,9 +225,6 @@ fn home_arg() -> Result<String, String> {
     }
 }
 
-/// On: registers the admin sign-in task (one UAC prompt) so memory lighting works, and
-/// drops the old Run value. Off: removes both. May wait on a UAC prompt: call it off the
-/// UI thread.
 /// The agent next to the studio.
 fn agent_path() -> Result<std::path::PathBuf, String> {
     std::env::current_exe()
@@ -271,6 +268,9 @@ fn set_tray_autostart(on: bool) -> Result<(), String> {
     win::write_run_value(TRAY_RUN_VALUE, &line)
 }
 
+/// On: registers the admin sign-in task (one UAC prompt) so memory lighting works, and
+/// drops the old Run value. Off: removes both. May wait on a UAC prompt: call it off the
+/// UI thread.
 pub fn set_autostart(on: bool) -> Result<(), String> {
     let studio = std::env::current_exe().map_err(|e| format!("Cannot locate OpenChroma: {e}"))?;
     set_tray_autostart(on)?;

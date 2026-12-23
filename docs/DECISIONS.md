@@ -213,8 +213,7 @@ Decision:
 
 Why: a leftover `stop` file would end the engine at its next start; 4 Hz polling adds up to
 250 ms lag to every slider move; saving with `sync_all` on every drag tick stalls the UI
-thread and hammers the disk (the project sits on Z:, which may not be NTFS). Events cost
-nothing while idle.
+thread and hammers the disk (which may not be NTFS). Events cost nothing while idle.
 
 Defects to fix in the same package:
 - `Publisher::new` reads `GetLastError()` after the temporary name buffer has been freed. Bind
@@ -913,3 +912,42 @@ Decision:
     were running start again, and the uninstaller removes sign-in entries only after its
     administrator step succeeded and removes nothing when a vendor service it turned off
     cannot be turned back on. A silent update keeps the user's start-up choice.
+
+## ADR-030 Rest on change, tolerate a shared bus, share hardware corrections
+
+Status: accepted (0.6.0).
+
+Context: with Screen sync every worker and the control loop ran at frame rate even over a
+still picture. Memory lighting closed and reopened its device on every busy bus, with backoff
+up to 30 s of dark or frozen memory. Hardware corrections (components, colour order, part
+balance, power limit, device balance) were stored per profile, so switching profiles undid
+them.
+
+Decision:
+1. **Helpers signal news.** The capture and music helpers set the `grid` and `audio` events only
+   when the frame, state or levels changed. The control loop waits on them; its own timeout
+   (250 ms) only paces housekeeping and stays below `FRESH_GRID` and `STALE_HEARTBEAT`.
+2. **Screen effects are not "animated".** `Program::animated` covers changes with time alone. A
+   worker runs while `Smoother::apply` reports the fade as unsettled, then waits for a change;
+   the control loop wakes it only when the grid differs.
+3. **Pace from the start of a write.** Some devices (Logitech G560) need most of their interval to
+   accept a write; pacing from its end halved their rate.
+4. **`Device::recovers`.** True only for SMBus memory: every transfer stands alone, so a busy bus
+   (up to 10 s) or five failed transfers in a row are retried on the same handle, then the
+   whole frame is sent again. HID handles are still dropped after any fault. Unchanged memory
+   blocks are sent again every 4 s, which repairs what another program wrote.
+5. **Memory discovery is per address**: present, absent, unsure (absent after three looks) or
+   busy. A busy bus ends the look, so the control loop never waits for eight addresses.
+   Addresses without an answer are asked again (5 s doubling to a minute, 20 times; then on a
+   device change or resume). A stick above such an address waits, so names stay stable.
+   PawnIO open failures are absent, unavailable (lasting) or transient (tried again).
+6. **`Fault::Rejected` is retried** (30 s doubling to 10 min) instead of parked until a rescan.
+7. **Corrections belong to the hardware.** `profiles::sync_active` writes them into every
+   profile, removals included (the studio drops the entry of a device without settings, so a
+   missing entry means no corrections); opening an older file fills gaps from the other
+   profiles, the live value first.
+   The settings schema is unchanged, so 0.5 still opens the file.
+8. **Idle** counts from the last input or the last moment a program kept the display on
+   (`SystemExecutionState` has `ES_DISPLAY_REQUIRED`), the same signal Windows uses.
+9. `windows`/`windows-sys` stay at 0.62/0.61: 0.101 no longer clears `VARIANT` and `PROPVARIANT`
+   on drop and fixes nothing used here.

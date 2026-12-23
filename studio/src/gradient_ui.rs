@@ -200,7 +200,7 @@ fn paint_ramp(p: &egui::Painter, rect: Rect, stops: &[Stop], pal: &Palette) {
 /// gradient tools. Returns whether `stops` changed.
 pub fn editor(ui: &mut Ui, stops: &mut Vec<Stop>, pal: &mut Palette) -> bool {
     let before = stops.clone();
-    let id = ui.id().with("gradient");
+    let id = ui.scope_id().with("gradient");
     let sel_id = id.with("selected");
     let mut sel: Option<usize> = ui
         .data(|d| d.get_temp::<usize>(sel_id))
@@ -354,7 +354,9 @@ pub fn editor(ui: &mut Ui, stops: &mut Vec<Stop>, pal: &mut Palette) -> bool {
     tools(ui, id, stops, &mut sel, pal);
 
     match sel {
-        Some(j) => ui.data_mut(|d| d.insert_temp(sel_id, j)),
+        Some(j) => {
+            ui.data_mut(|d| d.insert_temp(sel_id, j));
+        }
         None => ui.data_mut(|d| d.remove::<usize>(sel_id)),
     }
     *stops != before
@@ -531,7 +533,9 @@ fn save_form(ui: &mut Ui, id: Id, stops: &[Stop], pal: &mut Palette) {
                 ui.data_mut(|d| d.remove::<String>(err_id));
                 ui.close();
             }
-            Err(e) => ui.data_mut(|d| d.insert_temp(err_id, e)),
+            Err(e) => {
+                ui.data_mut(|d| d.insert_temp(err_id, e));
+            }
         }
     }
     if let Some(e) = ui.data(|d| d.get_temp::<String>(err_id)) {

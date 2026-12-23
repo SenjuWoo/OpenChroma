@@ -37,6 +37,35 @@ pub fn ensure_board_lighting() -> Result<BoardSwitch, String> {
     on_atk_thread(|atk| unsafe { switch_on(atk) })
 }
 
+/// Runs [`ensure_board_lighting`] beside the engine's start, so lights never wait for
+/// it, and tries again while the ATK service is still starting (sign-in). The receiver
+/// gets the final result once.
+pub fn ensure_in_background() -> mpsc::Receiver<Result<BoardSwitch, String>> {
+    let (tx, rx) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("asus-board".into())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let mut tries = 1;
+            let result = loop {
+                match ensure_board_lighting() {
+                    Err(why) if tries < TRIES && why != NOT_INSTALLED && why != NO_SWITCH => {
+                        tries += 1;
+                        std::thread::sleep(RETRY);
+                    }
+                    done => break done,
+                }
+            };
+            let _ = tx.send(result);
+        });
+    rx
+}
+
+const NOT_INSTALLED: &str = "ASUS ATK service not installed";
+const NO_SWITCH: &str = "the board has no RGB LED switch";
+const TRIES: u32 = 4;
+const RETRY: Duration = Duration::from_secs(15);
+
 /// Reads the switch without changing it: 1 on, 0 off.
 pub fn read_board_lighting() -> Result<u32, String> {
     on_atk_thread(|atk| unsafe { get_item(atk, RGB_LED_S0_SWITCH) })
@@ -62,8 +91,8 @@ fn on_atk_thread<T: Send + 'static>(
 }
 
 unsafe fn atk() -> Result<IDispatch, String> {
-    let clsid = unsafe { CLSIDFromProgID(w!("atkexCom.axdata")) }
-        .map_err(|_| "ASUS ATK service not installed".to_string())?;
+    let clsid =
+        unsafe { CLSIDFromProgID(w!("atkexCom.axdata")) }.map_err(|_| NOT_INSTALLED.to_string())?;
     unsafe { CoCreateInstance(&clsid, None, CLSCTX_LOCAL_SERVER) }
         .map_err(|e| format!("ASUS ATK service unavailable ({e})"))
 }
@@ -101,7 +130,7 @@ unsafe fn get_item(atk: &IDispatch, id: u32) -> Result<u32, String> {
     }
     let ok = unsafe { call(atk, w!("iAcpiGetItem"), &mut [ui4(id), out]) }?;
     if ok == 0 {
-        return Err("the board has no RGB LED switch".into());
+        return Err(NO_SWITCH.into());
     }
     Ok(value)
 }

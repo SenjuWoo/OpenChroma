@@ -9,7 +9,7 @@
 
 use super::Fault;
 use std::ffi::CString;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
@@ -48,6 +48,17 @@ pub trait Smbus: Send + Sync {
     fn hold(&self) -> Result<Hold<'_>, Fault> {
         Ok(Hold(None))
     }
+}
+
+/// Why the bus could not be opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BusError {
+    /// PawnIO is not installed: nothing to report.
+    Absent,
+    /// It will not work in this process (no admin rights, unsupported chipset).
+    Unavailable(String),
+    /// It may work on a later attempt (driver still starting, bus busy).
+    Transient(String),
 }
 
 /// See [`Smbus::hold`].
@@ -91,14 +102,23 @@ impl Drop for PawnInner {
 }
 
 impl Pawn {
-    /// The process-wide bus, opened on first use. `Err` explains why memory lighting
-    /// is unavailable (PawnIO missing, not elevated, unsupported chipset).
-    pub fn shared() -> Result<Arc<Pawn>, String> {
-        static BUS: OnceLock<Result<Arc<Pawn>, String>> = OnceLock::new();
-        BUS.get_or_init(|| Pawn::open().map(Arc::new)).clone()
+    /// The process-wide bus, opened on first use. Success and lasting failures are
+    /// remembered; a transient failure is tried again on the next call.
+    pub fn shared() -> Result<Arc<Pawn>, BusError> {
+        static BUS: Mutex<Option<Result<Arc<Pawn>, BusError>>> = Mutex::new(None);
+        let mut slot = BUS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(known) = slot.as_ref() {
+            return known.clone();
+        }
+        let opened = Pawn::open().map(Arc::new);
+        if !matches!(opened, Err(BusError::Transient(_))) {
+            *slot = Some(opened.clone());
+        }
+        opened
     }
 
-    fn open() -> Result<Self, String> {
+    fn open() -> Result<Self, BusError> {
+        use BusError::{Transient, Unavailable};
         let dll = std::env::var_os("ProgramFiles")
             .map(|p| {
                 std::path::PathBuf::from(p)
@@ -106,15 +126,15 @@ impl Pawn {
                     .join("PawnIOLib.dll")
             })
             .filter(|p| p.is_file())
-            .ok_or("PawnIO is not installed")?;
+            .ok_or(BusError::Absent)?;
         // SAFETY: loading the PawnIO user-mode library from its install folder; the
         // module stays loaded for the life of the process.
         let lib = unsafe { LoadLibraryW(PCWSTR(HSTRING::from(dll.as_os_str()).as_ptr())) }
-            .map_err(|e| format!("PawnIOLib.dll: {e}"))?;
+            .map_err(|e| Unavailable(format!("PawnIOLib.dll: {e}")))?;
         let sym = |name: &[u8]| {
             // SAFETY: NUL-terminated export name.
             unsafe { GetProcAddress(lib, PCSTR(name.as_ptr())) }
-                .ok_or_else(|| "PawnIOLib.dll is missing an export".to_string())
+                .ok_or_else(|| Unavailable("PawnIOLib.dll is missing an export".into()))
         };
         // SAFETY: signatures follow PawnIOLib.h (HRESULT STDAPICALLTYPE functions).
         let (open, load, execute, close): (OpenFn, LoadFn, ExecuteFn, CloseFn) = unsafe {
@@ -130,9 +150,9 @@ impl Pawn {
         let hr = unsafe { open(&mut handle) };
         if hr != 0 {
             return Err(if hr as u32 == 0x8007_0005 {
-                "the engine needs admin rights for memory lighting".into()
+                Unavailable("the engine needs admin rights for memory lighting".into())
             } else {
-                format!("PawnIO open failed (0x{:08X})", hr as u32)
+                Transient(format!("PawnIO open failed (0x{:08X})", hr as u32))
             });
         }
         let inner = PawnInner {
@@ -143,12 +163,12 @@ impl Pawn {
         // SAFETY: the blob is the embedded signed module.
         let hr = unsafe { load(inner.handle, MODULE.as_ptr(), MODULE.len()) };
         if hr != 0 {
-            return Err(format!(
+            return Err(Unavailable(format!(
                 "this chipset's SMBus is not supported (0x{:08X})",
                 hr as u32
-            ));
+            )));
         }
-        let shared = SharedMutex::create()?;
+        let shared = SharedMutex::create().map_err(Transient)?;
         let pawn = Pawn {
             inner: Mutex::new(inner),
             shared,
@@ -156,11 +176,11 @@ impl Pawn {
         };
         let mut out = [0u64; 3];
         pawn.execute("ioctl_identity", &[], &mut out)
-            .map_err(|e| format!("SMBus identity: {e}"))?;
+            .map_err(|e| Transient(format!("SMBus identity: {e}")))?;
         let mut out1 = [0u64; 1];
         // Main port only; ports 2-4 remap a shared chipset register.
         pawn.locked(|| pawn.execute("ioctl_piix4_port_sel", &[0], &mut out1))
-            .map_err(|e| format!("SMBus port: {e}"))?;
+            .map_err(|e| Transient(format!("SMBus port: {e}")))?;
         Ok(Pawn {
             identity: format!(
                 "AMD SMBus at 0x{:X} (PCI {:04X}:{:04X})",
@@ -190,8 +210,11 @@ impl Pawn {
         };
         match hr as u32 {
             0 => Ok(written),
-            // STATUS_IO_TIMEOUT as HRESULT (NT facility) or Win32 ERROR_TIMEOUT.
-            0xD000_00B5 | 0x8007_05B4 => Err(Fault::Timeout),
+            // STATUS_IO_TIMEOUT as HRESULT (NT facility), or Win32 ERROR_TIMEOUT or
+            // ERROR_SEM_TIMEOUT (what STATUS_IO_TIMEOUT becomes on the way out).
+            0xD000_00B5 | 0x8007_05B4 | 0x8007_0079 => Err(Fault::Timeout),
+            // STATUS_DEVICE_BUSY: the controller is still on another program's transfer.
+            0x9000_0011 | 0x8007_00AA => Err(Fault::Busy),
             // No ACK, bus collision and the rest: the device did not take the transfer.
             code => Err(Fault::Io(format!("SMBus transfer failed (0x{code:08X})"))),
         }

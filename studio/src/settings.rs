@@ -304,7 +304,7 @@ impl Studio {
             changed = true;
         }
         if self.cfg.app.rules.len() < MAX_RULES {
-            let id = Id::new("new-rule-exe");
+            let id = Id::unique("new-rule-exe");
             let mut text: String = ui.data(|d| d.get_temp(id)).unwrap_or_default();
             let mut add = false;
             ui.horizontal(|ui| {
@@ -349,7 +349,7 @@ impl Studio {
             ui,
             "Work anywhere in Windows while OpenChroma runs in the tray. Use Ctrl or Alt with a key.",
         );
-        let rec_id = Id::new("hotkey-recording");
+        let rec_id = Id::unique("hotkey-recording");
         let mut recording: Option<usize> = ui.data(|d| d.get_temp(rec_id)).flatten();
         let failed = self
             .agent_link
@@ -519,7 +519,7 @@ impl Studio {
                 self.changed();
             }
         });
-        let confirm_id = Id::new("confirm-reset");
+        let confirm_id = Id::unique("confirm-reset");
         let confirm: bool = ui.data(|d| d.get_temp(confirm_id)).unwrap_or(false);
         if !confirm {
             let reset = ui.add(

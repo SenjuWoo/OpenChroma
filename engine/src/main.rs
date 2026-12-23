@@ -6,7 +6,7 @@
 //!   openchroma-engine --effect <name> force an effect (solid, breath, wave, spectrum, aurora, screen, off)
 //!   openchroma-engine --stop          ask a running engine to exit
 //!   openchroma-engine --probe         list devices and run read-only identification, then exit
-//!   openchroma-engine --status        print the running engine's last published status (JSON)
+//!   openchroma-engine --status        print the running engine's status (JSON)
 //!   openchroma-engine --capture <n>   internal: screen capture helper for display n
 //!   openchroma-engine --audio         internal: music (loopback) helper
 #![cfg_attr(not(test), windows_subsystem = "windows")]
@@ -80,8 +80,8 @@ fn main() {
     std::process::exit(runtime::run(runtime::Options { mode, effect }));
 }
 
-/// Prints the status the running engine last published (refreshed while the studio is
-/// open). Exit code 1 when no engine is running.
+/// Prints the running engine's status: asks for a fresh one, and falls back to the last
+/// one it published. Exit code 1 when no engine is running.
 fn print_status() -> i32 {
     use chroma_core::{Status, ipc};
     if !ipc::engine_running() {
@@ -89,16 +89,26 @@ fn print_status() -> i32 {
         return 1;
     }
     let mut scratch = Vec::new();
-    let status = ipc::channel(ipc::STATUS)
-        .ok()
-        .and_then(|channel| ipc::peek_json::<Status>(&channel, &mut scratch));
+    let status = ipc::channel(ipc::STATUS).ok().and_then(|mut channel| {
+        let mut latest = ipc::recv_json::<Status>(&mut channel, &mut scratch);
+        let _ = ipc::signal(ipc::EVENT_WAKE);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if let Some(fresh) = ipc::recv_json::<Status>(&mut channel, &mut scratch) {
+                latest = Some(fresh);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        latest
+    });
     match status.and_then(|s| serde_json::to_string_pretty(&s).ok()) {
         Some(json) => {
             println!("{json}");
             0
         }
         None => {
-            eprintln!("the engine has not published a status yet (open the studio)");
+            eprintln!("the engine did not answer");
             1
         }
     }

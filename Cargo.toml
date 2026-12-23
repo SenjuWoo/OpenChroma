@@ -3,15 +3,15 @@ members = ["core", "engine", "studio", "agent", "setup", "tools/winres"]
 resolver = "2"
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.95"
 
 [workspace.dependencies]
 chroma-core = { path = "core" }
 chroma-winres = { path = "tools/winres" }
-serde = { version = "=1.0.228", features = ["derive"] }
-serde_json = "=1.0.145"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
 windows = "=0.62.2"
 
 [profile.release]

@@ -1198,7 +1198,12 @@ pub(crate) fn colours(ui: &mut Ui, d: &mut LayerDraft, pal: &mut Palette) {
             gradient_ui::editor(ui, &mut d.stops, pal);
             labelled(ui, "Colour by");
             let options = color_by_options(d);
-            pick(ui, &format!("by-{:?}", ui.id()), &options, &mut d.color_by);
+            pick(
+                ui,
+                &format!("by-{:?}", ui.scope_id()),
+                &options,
+                &mut d.color_by,
+            );
         }
     }
 }

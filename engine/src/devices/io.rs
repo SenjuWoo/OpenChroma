@@ -85,7 +85,7 @@ impl HidIo {
 impl Io for HidIo {
     fn write(&mut self, report: &[u8]) -> Result<(), Fault> {
         let written = self.device.write(report).map_err(|e| fault("write", e))?;
-        // hidapi 2.6.6 windows-native returns 0 when WriteFile completes synchronously
+        // hidapi 2.6.7 windows-native returns 0 when WriteFile completes synchronously
         // and the transferred size (padded to the collection's output report length)
         // when it completes through the overlapped wait. Fewer bytes means the
         // collection's reports are shorter than the packet: the wrong endpoint.

@@ -6,14 +6,14 @@
 [![Release](https://img.shields.io/github/v/release/SenjuWoo/OpenChroma?label=release&color=40d6c1&labelColor=111520)](https://github.com/SenjuWoo/OpenChroma/releases/latest)
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-897df1?labelColor=111520)
 ![Price](https://img.shields.io/badge/price-free%2C%20every%20feature-40d6c1?labelColor=111520)
-[![Rust](https://img.shields.io/badge/rust-1.88%2B-f47e79?labelColor=111520)](Cargo.toml)
+[![Rust](https://img.shields.io/badge/rust-1.95%2B-f47e79?labelColor=111520)](Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-897df1?labelColor=111520)](LICENSE)
 
 **[Download](https://github.com/SenjuWoo/OpenChroma/releases/latest)** · **[Why](#why-openchroma)** · **[Features](#what-you-get)** · **[Devices](#supported-devices)** · **[Privacy](#privacy)** · **[Changelog](CHANGELOG.md)**
 
 </div>
 
-OpenChroma runs every light on your desk from one place: Razer, ASUS ROG / Aura, Logitech, RGB memory, ARGB fans and strips, and any Windows Dynamic Lighting (LampArray) device. It replaces the lighting side of Razer Synapse, Armoury Crate, SignalRGB and G HUB with one 5 MB download that sits at about 0.1 % CPU.
+OpenChroma runs every light on your desk from one place: Razer, ASUS ROG / Aura, Logitech, RGB memory, ARGB fans and strips, and any Windows Dynamic Lighting (LampArray) device. It replaces the lighting side of Razer Synapse, Armoury Crate, SignalRGB and G HUB with one 6 MB download that sits at about 0.1 % CPU.
 
 ## Why OpenChroma
 
@@ -49,7 +49,7 @@ OpenChroma runs every light on your desk from one place: Razer, ASUS ROG / Aura,
   - Per-header **colour order**, **power limit** and **colour balance** fix fans that show the wrong colour or turn yellow at full brightness.
 - **Per-device control.** Every device can play its own effect, brightness or fixed colour, so the speakers can follow the screen while everything else runs Aurora. **Same colours as** keeps two devices in step.
 - **Lives in the tray.** Close the window and the lights keep running. Profiles switch from the tray, from global shortcuts you record, or per app, for example a game profile that applies while the game is in front.
-- **Automation.** Lights dim or go off when the screen sleeps, the PC locks or you've been idle a while.
+- **Automation.** Lights dim or go off when the screen sleeps, the PC locks or you've been idle a while (a playing video doesn't count as idle).
 
 <table align="center"><tr>
 <td align="center" width="50%"><img src="docs/presentation/gradients.png" alt="Gradient editor: a magenta-to-cyan bar with three markers, the middle one selected with its colour and position, next to the list of ready-made gradients from Fire to Candy" width="100%"><br><sub>The gradient bar and the ready-made gradients</sub></td>
@@ -124,15 +124,17 @@ Checked on real hardware:
 
 ## Lighter than what it replaces
 
-Measured with `scripts/measure.ps1` on version 0.4.0, using the release build, the Wave effect at 60 Hz and the studio window closed:
+Measured with `scripts/measure.ps1` on version 0.6.0, using the release build with the studio window closed:
 
 | Process | CPU (whole PC) | RAM (working set) |
 |---|---|---|
-| `openchroma-engine` | 0.11 % | 13 MB |
-| screen or music helper (runs only while an effect uses it) | 0.03 % | 12 MB |
-| `openchroma-agent` (tray, measured on 0.3.2) | ~0 % | 11 MB |
+| `openchroma-engine`, Wave at 60 Hz | 0.11 % | 13 MB |
+| `openchroma-engine`, Screen sync | under 0.1 %, ~0 % over a still picture | 13 MB |
+| screen helper (runs only while an effect uses it) | under 0.1 % | 38 MB |
+| music helper (runs only while an effect uses it) | 0.03 % | 12 MB |
+| `openchroma-agent` (tray) | ~0 % | 11 MB |
 
-A static scene sends only a 2-second keep-alive. **Power saver** (off by default) caps animation at 30 Hz and memory lighting at 15 Hz. Closing the studio window frees all of its memory while the lights keep running.
+A static scene, or Screen sync over a picture that stands still, sends only a 2-second keep-alive. **Power saver** (off by default) caps animation at 30 Hz and memory lighting at 15 Hz. Closing the studio window frees all of its memory while the lights keep running.
 
 ## How it works
 
@@ -174,7 +176,7 @@ openchroma-engine --stop             stop a running engine
 
 ## Build from source
 
-Needs Rust 1.88 or newer (2024 edition) on Windows x64.
+Needs Rust 1.95 or newer (2024 edition) on Windows x64.
 
 ```
 cargo build --release --workspace

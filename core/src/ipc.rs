@@ -51,6 +51,10 @@ pub const EVENT_RESCAN: &str = "rescan";
 pub const EVENT_RECOVER: &str = "recover";
 pub const EVENT_INPUT: &str = "input";
 pub const EVENT_OVERRIDE: &str = "override";
+/// Set by the capture helper when the grid or its state changed (not on heartbeats).
+pub const EVENT_GRID: &str = "grid";
+/// Set by the music helper when the levels changed.
+pub const EVENT_AUDIO: &str = "audio";
 pub const EVENT_COMMAND: &str = "command";
 pub const EVENT_NEEDS: &str = "needs";
 pub const EVENT_AGENT_QUIT: &str = "agent.quit";

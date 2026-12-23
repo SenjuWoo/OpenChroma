@@ -95,7 +95,7 @@ pub fn header(ui: &mut Ui, key: &str, name: &str, current: u16, settings: &mut D
                 });
                 ui.horizontal(|ui| {
                     // Any other count: type it, then add a fan or strip with it.
-                    let id = egui::Id::new(("custom-count", key));
+                    let id = egui::Id::unique(("custom-count", key));
                     let mut n: u16 = ui.data(|d| d.get_temp(id)).unwrap_or(10);
                     ui.add(
                         egui::DragValue::new(&mut n)
@@ -180,7 +180,7 @@ pub fn color_order_row(ui: &mut Ui, key: &str, settings: &mut DeviceSettings) {
             settings.power_limit.insert(key.to_string(), v);
         }
     }
-    let id = egui::Id::new(("part-balance-open", key));
+    let id = egui::Id::unique(("part-balance-open", key));
     let mut open: bool =
         ui.data(|d| d.get_temp(id)).unwrap_or(false) || settings.part_balance.contains_key(key);
     if !open && widgets::ghost(ui, "Colour balance...").on_hover_text(

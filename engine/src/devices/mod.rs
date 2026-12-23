@@ -12,8 +12,9 @@
 //!   `self.info().led_count()`.
 //! * [`Device::configure`] applies user settings that change the layout (ARGB strip
 //!   lengths) and returns true when `info()` changed.
-//! * Errors are typed [`Fault`]s. After any fault the runtime drops the device and
-//!   reopens with backoff; a handle is never reused after a timeout.
+//! * Errors are typed [`Fault`]s. After a fault the runtime drops the device and reopens
+//!   with backoff; a HID handle is never reused. Only a device that says it
+//!   [`Device::recovers`] (memory on the shared SMBus) is tried again in place first.
 //!
 //! Layout: one [`Descriptor`] row per supported model (ids, HID selector, protocol
 //! family with its static layout). A family turns the row into a [`Protocol`], which
@@ -35,12 +36,20 @@ pub mod io;
 mod lamparray;
 mod logitech;
 mod razer;
-mod smbus;
+pub mod smbus;
 
 use chroma_core::{DeviceInfo, DeviceSettings, Kind, PartInfo, Placement, Rgb};
 use hidapi::HidApi;
 use io::{HidIo, Io, MockIo};
-use std::{ffi::CString, fmt, sync::Arc, time::Duration};
+use std::{
+    ffi::CString,
+    fmt,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fault {
@@ -133,6 +142,11 @@ pub trait Device: Send {
     fn write(&mut self, frame: &[Rgb]) -> Result<(), Fault>;
     /// Shortest sensible time between frames for this device.
     fn min_interval(&self) -> Duration;
+    /// Whether [`Device::write`] may simply be tried again after `fault` on the same
+    /// handle. False for HID: a handle is never reused after a fault.
+    fn recovers(&self, _fault: &Fault) -> bool {
+        false
+    }
     /// Best-effort hand-back to firmware lighting on shutdown, where a known sequence exists.
     fn release(&mut self) {}
 }
@@ -444,41 +458,135 @@ impl Candidate {
     }
 }
 
-/// DRAM lighting controllers on the SMBus. Discovery is read-only (presence plus the ENE
-/// signature at 0x70-0x77), done once per process (memory does not hot-plug). Empty when
-/// PawnIO is unavailable.
-fn dram_candidates() -> Vec<Candidate> {
-    static FOUND: std::sync::OnceLock<Vec<Candidate>> = std::sync::OnceLock::new();
-    FOUND
-        .get_or_init(|| {
-            let Ok(bus) = smbus::Pawn::shared() else {
-                return Vec::new();
-            };
-            (ene_dram::FIRST_ADDRESS..=ene_dram::LAST_ADDRESS)
-                .filter(|&address| ene_dram::has_signature(bus.as_ref(), address))
-                .enumerate()
-                .map(|(i, address)| Candidate {
-                    key: format!("ene-dram#{address:02x}"),
-                    name: format!("RGB memory {}", i + 1),
-                    source: Source::Dram {
-                        bus: bus.clone(),
-                        address,
-                        index: i + 1,
-                    },
-                })
-                .collect()
-        })
-        .clone()
+/// What discovery knows about the memory lighting addresses. Memory does not hot-plug, so
+/// an answer is final; an address the bus was too busy to ask is asked again next scan.
+#[derive(Debug)]
+struct MemoryMap {
+    found: Vec<u8>,
+    /// Addresses without a final answer, with how often a look came back unsure.
+    unsure: Vec<(u8, u8)>,
+    looked: Option<Instant>,
 }
 
-/// The memory-lighting bus: its identity, or why it is unavailable. `Err(None)` means
-/// PawnIO is simply not installed (nothing to report).
-pub fn memory_bus() -> Result<String, Option<String>> {
-    match smbus::Pawn::shared() {
-        Ok(bus) => Ok(bus.identity.clone()),
-        Err(why) if why == "PawnIO is not installed" => Err(None),
-        Err(why) => Err(Some(format!("Memory lighting is off: {why}"))),
+impl MemoryMap {
+    /// Unsure looks after which an address counts as absent.
+    const LOOKS: u8 = 3;
+    /// Scans for other devices come faster than a bus recovers; they do not look again.
+    const PAUSE: Duration = Duration::from_secs(4);
+
+    fn new() -> Self {
+        Self {
+            found: Vec::new(),
+            unsure: (ene_dram::FIRST_ADDRESS..=ene_dram::LAST_ADDRESS)
+                .map(|address| (address, 0))
+                .collect(),
+            looked: None,
+        }
     }
+
+    /// Asks given-up addresses again at the next look: those above the last stick, so the
+    /// sticks already in use stay listed with their numbers.
+    fn start_over(&mut self) {
+        let found = std::mem::take(&mut self.found);
+        let above = found.last().copied().unwrap_or(0);
+        let waiting = std::mem::replace(self, Self::new()).unsure;
+        self.unsure
+            .retain(|&(a, _)| a > above || waiting.iter().any(|&(w, _)| w == a));
+        self.found = found;
+    }
+
+    fn look(&mut self, bus: &dyn smbus::Smbus, now: Instant) {
+        use ene_dram::Presence;
+        if self
+            .looked
+            .is_some_and(|at| now.duration_since(at) < Self::PAUSE)
+        {
+            return;
+        }
+        self.looked = Some(now);
+        let mut busy = false;
+        for (address, looks) in std::mem::take(&mut self.unsure) {
+            // A held bus makes every transfer wait: ask the rest next time.
+            if busy {
+                self.unsure.push((address, looks));
+                continue;
+            }
+            match ene_dram::presence(bus, address) {
+                Presence::Present => self.found.push(address),
+                Presence::Absent => {}
+                Presence::Unsure if looks + 1 < Self::LOOKS => {
+                    self.unsure.push((address, looks + 1))
+                }
+                Presence::Unsure => {}
+                Presence::Busy => {
+                    busy = true;
+                    self.unsure.push((address, looks));
+                }
+            }
+        }
+        self.found.sort_unstable();
+    }
+
+    /// Sticks found, with their 1-based position. One above an unanswered address waits
+    /// for that answer, because its number depends on it.
+    fn sticks(&self) -> impl Iterator<Item = (usize, u8)> + '_ {
+        self.found
+            .iter()
+            .enumerate()
+            .take_while(|&(_, &address)| self.unsure.iter().all(|&(a, _)| a > address))
+            .map(|(i, &address)| (i + 1, address))
+    }
+}
+
+/// Set while a scan could not finish looking for memory (bus busy, driver starting).
+static MEMORY_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Whether another scan may still find memory the last one could not ask about.
+pub fn memory_pending() -> bool {
+    MEMORY_PENDING.load(Ordering::Relaxed)
+}
+
+static MEMORY: Mutex<Option<MemoryMap>> = Mutex::new(None);
+
+/// Asks addresses given up on again at the next scan (device change, resume).
+pub fn look_for_memory_again() {
+    let mut slot = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = slot.as_mut() {
+        map.start_over();
+    }
+}
+
+/// DRAM lighting controllers on the SMBus. Discovery is read-only (presence plus the ENE
+/// signature at 0x70-0x77). Empty when PawnIO is unavailable.
+fn dram_candidates() -> Vec<Candidate> {
+    let bus = match smbus::Pawn::shared() {
+        Ok(bus) => bus,
+        Err(why) => {
+            let retry = matches!(why, smbus::BusError::Transient(_));
+            MEMORY_PENDING.store(retry, Ordering::Relaxed);
+            return Vec::new();
+        }
+    };
+    let mut slot = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let map = slot.get_or_insert_with(MemoryMap::new);
+    map.look(bus.as_ref(), Instant::now());
+    MEMORY_PENDING.store(!map.unsure.is_empty(), Ordering::Relaxed);
+    map.sticks()
+        .map(|(index, address)| Candidate {
+            key: format!("ene-dram#{address:02x}"),
+            name: format!("RGB memory {index}"),
+            source: Source::Dram {
+                bus: bus.clone(),
+                address,
+                index,
+            },
+        })
+        .collect()
+}
+
+/// The memory-lighting bus: its identity, or why it is unavailable.
+pub fn memory_bus() -> Result<String, smbus::BusError> {
+    smbus::Pawn::shared().map(|bus| bus.identity.clone())
 }
 
 // ---------------------------------------------------------------------------------
@@ -1446,6 +1554,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn memory_is_asked_again_only_where_the_bus_was_busy() {
+        use ene_dram::fake::FakeEne;
+        let stick = FakeEne::new(0x73, "AUDA0-E6K5-0101", 8);
+        let mut map = MemoryMap::new();
+        let mut now = Instant::now();
+        stick.fail(Some(Fault::Busy));
+        map.look(&stick, now);
+        assert_eq!(map.unsure.len(), 8, "nothing could be asked");
+        assert_eq!(map.sticks().count(), 0);
+        stick.fail(None);
+        map.look(&stick, now + Duration::from_secs(1));
+        assert_eq!(map.unsure.len(), 8, "too soon to look again");
+        now += MemoryMap::PAUSE;
+        map.look(&stick, now);
+        assert!(map.unsure.is_empty());
+        assert_eq!(map.sticks().collect::<Vec<_>>(), [(1, 0x73)]);
+        // Settled answers stay, whatever the bus does later.
+        stick.fail(Some(Fault::Busy));
+        map.look(&stick, now + MemoryMap::PAUSE);
+        assert_eq!(map.sticks().count(), 1);
+
+        // A stick above an unanswered address waits, so its number never changes.
+        let map = MemoryMap {
+            found: vec![0x71, 0x74],
+            unsure: vec![(0x73, 0), (0x75, 0)],
+            looked: None,
+        };
+        assert_eq!(map.sticks().collect::<Vec<_>>(), [(1, 0x71)]);
+    }
+
+    #[test]
+    fn an_address_that_only_times_out_is_given_up_after_a_few_looks() {
+        let stick = ene_dram::fake::FakeEne::new(0x73, "AUDA0-E6K5-0101", 8);
+        stick.fail(Some(Fault::Timeout));
+        let mut map = MemoryMap::new();
+        let mut now = Instant::now();
+        for _ in 1..MemoryMap::LOOKS {
+            map.look(&stick, now);
+            assert_eq!(map.unsure.len(), 8);
+            now += MemoryMap::PAUSE;
+        }
+        map.look(&stick, now);
+        assert!(map.unsure.is_empty() && map.found.is_empty());
+        // A device change or resume asks once more, at once.
+        stick.fail(None);
+        map.start_over();
+        map.look(&stick, now);
+        assert_eq!(map.sticks().collect::<Vec<_>>(), [(1, 0x73)]);
+        // The stick in use stays listed while the addresses above it are asked again.
+        map.start_over();
+        assert_eq!((map.unsure.len(), map.found.len()), (4, 1));
+        assert_eq!(map.sticks().count(), 1);
     }
 
     /// Read-only bring-up check against the attached hardware:

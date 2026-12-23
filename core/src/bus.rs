@@ -226,12 +226,9 @@ impl Channel {
     }
 
     /// Copies the payload out if it changed since the last `read_new`/`write` on this
-    /// handle. The lock is held only for the copy.
+    /// handle. The lock is held only for the copy; an unchanged payload is not copied.
     pub fn read_new(&mut self, buf: &mut Vec<u8>) -> Option<u64> {
-        let seq = self.read(buf)?;
-        if seq == self.last_seq {
-            return None;
-        }
+        let seq = self.copy_unless(Some(self.last_seq), buf)?;
         self.last_seq = seq;
         Some(seq)
     }
@@ -239,6 +236,11 @@ impl Channel {
     /// Copies the current payload into `buf`. Returns its sequence number, or `None` if
     /// nothing was ever written or the lock timed out.
     pub fn read(&self, buf: &mut Vec<u8>) -> Option<u64> {
+        self.copy_unless(None, buf)
+    }
+
+    /// Copies the payload unless its sequence number is `seen` (then `buf` stays as it is).
+    fn copy_unless(&self, seen: Option<u64>, buf: &mut Vec<u8>) -> Option<u64> {
         let _guard = self.lock(20)?;
         let bytes = self.bytes();
         if u32::from_le_bytes(bytes[0..4].try_into().unwrap()) != MAGIC {
@@ -246,6 +248,9 @@ impl Channel {
         }
         let len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
         let seq = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        if seen == Some(seq) {
+            return None;
+        }
         let payload = bytes.get(HEADER..HEADER + len)?;
         buf.clear();
         buf.extend_from_slice(payload);

@@ -486,8 +486,10 @@ impl Studio {
             ctx.input(|i| (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.clone()));
         if hovering {
             let screen = ctx.content_rect();
-            let painter =
-                ctx.layer_painter(egui::LayerId::new(Order::Foreground, Id::new("drop-hint")));
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                Order::Foreground,
+                Id::unique("drop-hint"),
+            ));
             painter.rect_filled(screen, 0, Color32::from_black_alpha(140));
             let card = Rect::from_center_size(screen.center(), vec2(420.0, 96.0));
             painter.rect_filled(card, 18, desk::SURFACE);
@@ -521,12 +523,11 @@ impl Studio {
         }
         let mut added = false;
         for f in dropped {
-            let name = f
-                .path
-                .as_ref()
-                .and_then(|p| p.file_name())
+            let path = f.path();
+            let name = path
+                .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| f.name.clone());
+                .unwrap_or_default();
             if !name.to_ascii_lowercase().ends_with(".json") {
                 self.toast(
                     format!("\"{name}\" isn't an OpenChroma effect file (.ocfx.json)"),
@@ -534,12 +535,7 @@ impl Studio {
                 );
                 continue;
             }
-            let bytes = match (&f.bytes, &f.path) {
-                (Some(b), _) => Ok(b.to_vec()),
-                (None, Some(path)) => read_capped(path),
-                (None, None) => Err("The file could not be read".to_string()),
-            };
-            match bytes.and_then(|b| parse(&b)) {
+            match read_capped(path).and_then(|b| parse(&b)) {
                 Ok(file) => added |= self.add_to_library(file),
                 Err(e) => self.toast(format!("\"{name}\" was not added: {e}"), Tone::Warn),
             }

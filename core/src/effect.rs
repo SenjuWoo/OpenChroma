@@ -24,6 +24,8 @@ pub const MAX_KEYS: usize = 16;
 pub const BANDS: usize = 16;
 /// Key events older than this are ignored everywhere.
 pub const KEY_WINDOW_MS: u64 = 5000;
+/// A beat's flash has faded below one colour step after this long.
+pub const BEAT_WINDOW_MS: u64 = 1500;
 
 /// An effect: 1 to 8 layers, bottom first.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -320,6 +322,15 @@ pub struct Audio {
     pub bands: [f32; BANDS],
     /// `now_ms` clock time of the last beat; 0 = none.
     pub beat_ms: u64,
+}
+
+impl Audio {
+    /// Whether music still shows at `now_ms`: something plays, or the last beat's flash
+    /// has not faded yet.
+    pub fn audible(&self, now_ms: u64) -> bool {
+        self.level > 0.0
+            || (self.beat_ms != 0 && now_ms.saturating_sub(self.beat_ms) < BEAT_WINDOW_MS)
+    }
 }
 
 /// Everything an effect may read in one frame.
@@ -945,19 +956,19 @@ impl Program {
         self.needs
     }
 
-    /// Whether output can change with time given this frame: clock- and screen-driven
-    /// effects always; key-driven ones while a recent press is still visible; music while the
-    /// helper reports sound.
+    /// Whether output changes with time alone, given this frame: clock-driven effects
+    /// always; key-driven ones while a recent press is still visible; music while the
+    /// helper reports sound. Screen colours change only with a new grid, which the caller
+    /// is told about, so they do not count here.
     pub fn animated(&self, frame: &Frame) -> bool {
         let n = self.needs;
         n.clock
-            || n.screen
             || (n.keys
                 && frame
                     .keys
                     .iter()
                     .any(|k| frame.now_ms.saturating_sub(k.at_ms) < KEY_WINDOW_MS))
-            || (n.audio && (frame.audio.level > 0.0 || frame.audio.beat_ms != 0))
+            || (n.audio && frame.audio.audible(frame.now_ms))
     }
 
     /// Whether the output depends on anything at all beyond the scene.
@@ -1917,6 +1928,16 @@ mod tests {
         assert!(l[0] > q[0] && l[2] > q[2], "{q:?} -> {l:?}");
         assert!(p.needs().audio);
         assert!(!p.animated(&quiet));
+        // The last beat keeps the lights moving only until its flash has faded.
+        let after = |now_ms| Frame {
+            audio: Audio {
+                beat_ms: 5000,
+                ..Audio::default()
+            },
+            ..Frame::at(1.0, now_ms)
+        };
+        assert!(p.animated(&after(5100)));
+        assert!(!p.animated(&after(5000 + BEAT_WINDOW_MS)));
     }
 
     #[test]

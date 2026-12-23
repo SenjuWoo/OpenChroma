@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.6.0 - 2026-12-22
+
+### Fixed
+- **Memory lighting dropped out** when a monitoring tool used the same bus. OpenChroma now waits its turn and carries on instead of closing the memory, and it repaints the memory by itself when another program changed its colours.
+- **Memory missing after sign-in** until the next restart when the bus was busy or its driver was still starting. OpenChroma keeps looking.
+- **Colour and brightness corrections were lost when switching profiles.** Component choices, colour order, balance and power limits describe your hardware, so every profile now shares them. Profiles still keep their own effect, colours and layout. Corrections made in one profile are copied to the others the first time you open 0.6.0.
+- A device that did not answer properly at start stayed off until you plugged it in again. It is now asked again from time to time.
+- Lights no longer go off or dim as idle while a video plays.
+- After locking the PC with Win+L, the first press of a key that was held at that moment was ignored by key effects.
+- A shortcut another program was using at sign-in is tried again later instead of staying dead.
+- `openchroma-engine --status` works without the studio open.
+
+### Changed
+- **Screen sync rests with the picture.** While nothing moves on the screen, the engine uses over 90 % fewer CPU cycles than 0.5.0 (measured side by side). With a video or game running it costs the same as before.
+- **Lighter studio.** Drawing an animated desk takes about half the CPU it did. While another window is in front it draws 30 frames a second instead of 60.
+- Lighting starts without waiting for the ASUS motherboard service.
+- The log no longer repeats the same device error over and over.
+- Release files no longer contain folder names of the PC that built them.
+- Built with eframe 0.38; building from source needs Rust 1.95 or newer.
+
 ## 0.5.0 - 2026-12-18
 
 ### Added

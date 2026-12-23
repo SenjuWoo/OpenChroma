@@ -135,7 +135,7 @@ pub fn install_fonts(ctx: &egui::Context) {
 }
 
 pub fn configure(ctx: &egui::Context) {
-    let mut style = (*ctx.style()).clone();
+    let mut style = (*ctx.global_style()).clone();
     style.text_styles = [
         (TextStyle::Heading, strong(20.0)),
         (TextStyle::Body, regular(13.5)),
@@ -195,7 +195,7 @@ pub fn configure(ctx: &egui::Context) {
         w.corner_radius = 10.into();
         w.expansion = 0.0;
     }
-    ctx.set_style(style);
+    ctx.set_global_style(style);
 }
 
 // ---------------------------------------------------------------------------------------

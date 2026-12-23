@@ -62,8 +62,11 @@ fn tiles(ui: &mut Ui, items: &[(String, &str)]) {
 impl Studio {
     pub fn drawers(&mut self, ctx: &egui::Context) {
         let open = self.drawer.is_some();
-        let k = ctx.animate_bool_with_time(Id::new("drawer-open"), open, 0.2);
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && open && !ctx.wants_keyboard_input() {
+        let k = ctx.animate_bool_with_time(Id::unique("drawer-open"), open, 0.2);
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && open
+            && !ctx.egui_wants_keyboard_input()
+        {
             self.drawer = None;
         }
         if k <= 0.0 {
@@ -72,7 +75,7 @@ impl Studio {
         let which = self
             .drawer
             .or_else(|| {
-                ctx.data(|d| d.get_temp::<u8>(Id::new("last-drawer")))
+                ctx.data(|d| d.get_temp::<u8>(Id::unique("last-drawer")))
                     .map(|v| match v {
                         0 => Drawer::Conflicts,
                         2 => Drawer::Library,
@@ -82,7 +85,7 @@ impl Studio {
             .unwrap_or(Drawer::Settings);
         ctx.data_mut(|d| {
             d.insert_temp(
-                Id::new("last-drawer"),
+                Id::unique("last-drawer"),
                 match which {
                     Drawer::Conflicts => 0u8,
                     Drawer::Settings => 1u8,
@@ -92,7 +95,7 @@ impl Studio {
         });
         let screen = ctx.content_rect();
         // Scrim: dims the app and closes the drawer on click.
-        egui::Area::new(Id::new("drawer-scrim"))
+        egui::Area::new(Id::unique("drawer-scrim"))
             .order(Order::Middle)
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
@@ -111,7 +114,7 @@ impl Studio {
             pos2(x, screen.top() + 70.0),
             pos2(x + WIDTH, screen.bottom() - 14.0),
         );
-        egui::Area::new(Id::new("drawer"))
+        egui::Area::new(Id::unique("drawer"))
             .order(Order::Foreground)
             .fixed_pos(rect.min)
             .show(ctx, |ui| {
@@ -491,7 +494,8 @@ impl Studio {
         }
         self.animating = true;
         let screen = ctx.content_rect();
-        let painter = ctx.layer_painter(egui::LayerId::new(Order::Foreground, Id::new("toasts")));
+        let painter =
+            ctx.layer_painter(egui::LayerId::new(Order::Foreground, Id::unique("toasts")));
         let mut y = screen.bottom() - 24.0;
         let max_w = 460.0;
         for toast in self.toasts.iter().rev().take(3) {

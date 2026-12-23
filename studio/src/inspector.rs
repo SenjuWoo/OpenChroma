@@ -36,9 +36,9 @@ fn describe(effect: Effect) -> &'static str {
 }
 
 impl Studio {
-    pub fn inspector(&mut self, ctx: &egui::Context, t: f32) {
-        egui::SidePanel::right("inspector")
-            .exact_width(356.0)
+    pub fn inspector(&mut self, ui: &mut egui::Ui, t: f32) {
+        egui::Panel::right("inspector")
+            .exact_size(356.0)
             .resizable(false)
             .show_separator_line(false)
             .frame(Frame::new().fill(BG).inner_margin(Margin {
@@ -47,7 +47,7 @@ impl Studio {
                 top: 4,
                 bottom: 18,
             }))
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .scroll_bar_visibility(

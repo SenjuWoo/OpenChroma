@@ -84,7 +84,7 @@ pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
     let knob = pos2(x, rect.center().y);
     p.circle_filled(knob + vec2(0.0, 1.0), 8.5, Color32::from_black_alpha(60));
     p.circle_filled(knob, 8.0, mix(MUTED, MINT, t));
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *on, ""));
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, ""));
     resp
 }
 
@@ -399,7 +399,7 @@ pub fn select(ui: &mut Ui, id: &str, options: &[String], selected: &mut usize) -
     desk::icon::chevron_down(p, rect.right_center() - vec2(16.0, 0.0), 16.0, MUTED);
     let mut changed = false;
     Popup::menu(&resp)
-        .id(egui::Id::new(id))
+        .id(egui::Id::unique(id))
         .width(width)
         .show(|ui| {
             for (i, name) in options.iter().enumerate() {

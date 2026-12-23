@@ -18,7 +18,7 @@ lamparray = ["windows/Foundation", "windows/Foundation_Collections", "windows/De
 chroma-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-hidapi = { version = "=2.6.6", default-features = false, features = ["windows-native"] }
+hidapi = { version = "=2.6.7", default-features = false, features = ["windows-native"] }
 windows = { workspace = true, features = [
   "Win32_Foundation",
   "Win32_Security",

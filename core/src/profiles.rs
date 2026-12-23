@@ -1,38 +1,136 @@
 //! Named scene profiles. `Config.scene` is always the live scene; `active_profile` names
-//! the profile it belongs to. The desk layout (placements and strip lengths) describes
-//! physical hardware, so it follows the user across profiles.
+//! the profile it belongs to. The desk layout (placements and strip lengths) and the
+//! hardware corrections (fan chains, colour order, balance, power limit) describe
+//! physical hardware, so every profile holds the same ones (ADR-030).
 
-use crate::{Config, Scene};
+use crate::{Config, DeviceSettings, Scene};
+use std::collections::BTreeMap;
 
 pub const DEFAULT_NAME: &str = "Default";
 pub const MAX_NAME: usize = 32;
 
-/// Makes sure there is at least one profile and that the active one exists.
+/// Makes sure there is at least one profile and that the active one exists, and gathers
+/// hardware corrections that 0.5 and older stored in a single profile.
 pub fn ensure(cfg: &mut Config) {
     if cfg.profiles.is_empty() {
         cfg.profiles
             .insert(DEFAULT_NAME.to_string(), cfg.scene.clone());
         cfg.active_profile = DEFAULT_NAME.to_string();
-    } else if !cfg.profiles.contains_key(&cfg.active_profile) {
+    }
+    // First, while every profile still has its own: storing the live scene replaces them.
+    adopt_corrections(cfg);
+    if !cfg.profiles.contains_key(&cfg.active_profile) {
         cfg.active_profile = cfg.profiles.keys().next().cloned().unwrap_or_default();
         sync_active(cfg);
     }
 }
 
-/// Stores the live scene into the active profile.
+/// Stores the live scene into the active profile and its hardware corrections into
+/// every other one.
 pub fn sync_active(cfg: &mut Config) {
-    if let Some(slot) = cfg.profiles.get_mut(&cfg.active_profile)
-        && *slot != cfg.scene
-    {
-        *slot = cfg.scene.clone();
+    let Config {
+        scene,
+        profiles,
+        active_profile,
+        ..
+    } = cfg;
+    for (name, slot) in profiles {
+        if name == active_profile {
+            if slot != scene {
+                *slot = scene.clone();
+            }
+        } else {
+            carry_corrections(scene, slot);
+        }
     }
 }
 
 fn carry_layout(from: &Scene, to: &mut Scene) {
     to.placements = from.placements.clone();
+    for (key, d) in &mut to.devices {
+        if !from.devices.contains_key(key) {
+            d.strip_lengths.clear();
+        }
+    }
     for (key, settings) in &from.devices {
         to.devices.entry(key.clone()).or_default().strip_lengths = settings.strip_lengths.clone();
     }
+    carry_corrections(from, to);
+}
+
+const NEUTRAL: [f32; 3] = [1.0; 3];
+
+/// Whether the device has any setting that describes its hardware rather than a look.
+fn corrected(d: &DeviceSettings) -> bool {
+    !d.components.is_empty()
+        || !d.color_order.is_empty()
+        || !d.part_balance.is_empty()
+        || !d.power_limit.is_empty()
+        || d.balance != NEUTRAL
+}
+
+/// Makes `to` use exactly the corrections of `from`. A device `from` does not list has
+/// none: the studio drops the entry of a device that is back to its defaults.
+fn carry_corrections(from: &Scene, to: &mut Scene) {
+    let none = DeviceSettings::default();
+    let dropped: Vec<String> = to
+        .devices
+        .iter()
+        .filter(|(key, d)| corrected(d) && !from.devices.contains_key(*key))
+        .map(|(key, _)| key.clone())
+        .collect();
+    for (key, source) in from
+        .devices
+        .iter()
+        .chain(dropped.iter().map(|key| (key, &none)))
+    {
+        let same = match to.devices.get(key) {
+            None => !corrected(source),
+            Some(d) => {
+                d.components == source.components
+                    && d.color_order == source.color_order
+                    && d.part_balance == source.part_balance
+                    && d.power_limit == source.power_limit
+                    && d.balance == source.balance
+            }
+        };
+        if same {
+            continue;
+        }
+        let d = to.devices.entry(key.clone()).or_default();
+        d.components = source.components.clone();
+        d.color_order = source.color_order.clone();
+        d.part_balance = source.part_balance.clone();
+        d.power_limit = source.power_limit.clone();
+        d.balance = source.balance;
+    }
+}
+
+/// Fills corrections the live scene lacks from the other profiles. Since 0.6 every save
+/// writes the same corrections to all profiles, so this only finds something in an older
+/// file, where a power limit set in one profile was missing in the next.
+fn adopt_corrections(cfg: &mut Config) {
+    fn fill<V: Clone>(to: &mut BTreeMap<String, V>, from: &BTreeMap<String, V>) {
+        for (part, value) in from {
+            to.entry(part.clone()).or_insert_with(|| value.clone());
+        }
+    }
+    for (name, scene) in &cfg.profiles {
+        if *name == cfg.active_profile {
+            continue;
+        }
+        for (key, source) in scene.devices.iter().filter(|(_, d)| corrected(d)) {
+            let d = cfg.scene.devices.entry(key.clone()).or_default();
+            fill(&mut d.components, &source.components);
+            fill(&mut d.color_order, &source.color_order);
+            fill(&mut d.part_balance, &source.part_balance);
+            fill(&mut d.power_limit, &source.power_limit);
+            if d.balance == NEUTRAL {
+                d.balance = source.balance;
+            }
+        }
+    }
+    sync_active(cfg);
 }
 
 /// Switches to `name`, keeping the current desk layout. Returns false if it is unknown.
@@ -224,6 +322,104 @@ mod tests {
         let leds = &cfg.scene.devices["board"].led_colors;
         assert_eq!(leds.len(), 1);
         assert_eq!(leds[&7], [0, 0, 255]);
+    }
+
+    #[test]
+    fn hardware_corrections_are_shared_and_looks_are_not() {
+        let mut cfg = Config::default();
+        ensure(&mut cfg);
+        let board = cfg.scene.devices.entry("board".into()).or_default();
+        board.power_limit.insert("argb3".into(), 0.21);
+        board.part_balance.insert("argb3".into(), [0.85, 0.7, 1.0]);
+        board
+            .color_order
+            .insert("argb3".into(), crate::ColorOrder::Grb);
+        board.balance = [0.7, 0.65, 1.0];
+        board.brightness = 0.4;
+        board.color_override = Some([1, 2, 3]);
+        let second = create(&mut cfg);
+        let board = &cfg.scene.devices["board"];
+        assert_eq!(board.power_limit["argb3"], 0.21, "a new profile is limited");
+        assert_eq!(board.part_balance["argb3"], [0.85, 0.7, 1.0]);
+        assert_eq!(board.color_order["argb3"], crate::ColorOrder::Grb);
+        assert_eq!(board.balance, [0.7, 0.65, 1.0]);
+        assert_eq!(board.brightness, 1.0, "looks stay with their profile");
+        assert_eq!(board.color_override, None);
+
+        // Removing a correction removes it everywhere, also after a restart.
+        let board = cfg.scene.devices.get_mut("board").unwrap();
+        board.power_limit.clear();
+        sync_active(&mut cfg);
+        ensure(&mut cfg);
+        assert!(cfg.scene.devices["board"].power_limit.is_empty());
+        assert!(switch(&mut cfg, DEFAULT_NAME));
+        let board = &cfg.scene.devices["board"];
+        assert!(board.power_limit.is_empty());
+        assert_eq!(board.color_override, Some([1, 2, 3]));
+        assert!(switch(&mut cfg, &second));
+
+        // A device back to all defaults loses its whole entry in the studio.
+        for reset in 0..2 {
+            let board = cfg.scene.devices.entry("board".into()).or_default();
+            board.balance = [0.7, 0.65, 1.0];
+            board.strip_lengths.insert("argb3".into(), 30);
+            sync_active(&mut cfg);
+            cfg.scene.devices.remove("board");
+            sync_active(&mut cfg);
+            if reset == 1 {
+                ensure(&mut cfg);
+            }
+            for name in [DEFAULT_NAME, second.as_str()] {
+                assert!(switch(&mut cfg, name));
+                let board = cfg.scene.devices.get("board");
+                assert!(board.is_none_or(|d| !corrected(d) && d.strip_lengths.is_empty()));
+            }
+        }
+    }
+
+    #[test]
+    fn corrections_survive_a_missing_active_profile() {
+        let mut cfg = Config::default();
+        let mut limited = Scene::default();
+        let d = limited.devices.entry("board".into()).or_default();
+        d.power_limit.insert("argb3".into(), 0.21);
+        cfg.profiles.insert("Aurora".into(), limited);
+        cfg.active_profile = "Gone".into();
+        ensure(&mut cfg);
+        assert_eq!(cfg.active_profile, "Aurora");
+        for scene in [&cfg.scene, &cfg.profiles["Aurora"]] {
+            assert_eq!(scene.devices["board"].power_limit["argb3"], 0.21);
+        }
+    }
+
+    #[test]
+    fn corrections_from_one_profile_of_an_older_file_reach_all() {
+        // As 0.5 saved it: the limit only in the profile where it was set.
+        let mut cfg = Config::default();
+        let mut limited = Scene::default();
+        let d = limited.devices.entry("board".into()).or_default();
+        d.power_limit.insert("argb3".into(), 0.21);
+        d.power_limit.insert("argb2".into(), 0.9);
+        let mut live = Scene::default();
+        let d = live.devices.entry("board".into()).or_default();
+        d.power_limit.insert("argb2".into(), 0.5);
+        cfg.profiles.insert("Aurora".into(), limited);
+        cfg.profiles.insert("Default".into(), live.clone());
+        cfg.active_profile = "Default".into();
+        cfg.scene = live;
+        ensure(&mut cfg);
+        for scene in [
+            &cfg.scene,
+            &cfg.profiles["Aurora"],
+            &cfg.profiles["Default"],
+        ] {
+            let limit = &scene.devices["board"].power_limit;
+            assert_eq!(limit["argb3"], 0.21, "gap filled");
+            assert_eq!(limit["argb2"], 0.5, "the live value wins");
+        }
+        let before = cfg.clone();
+        ensure(&mut cfg);
+        assert_eq!(cfg, before, "settles after one pass");
     }
 
     #[test]

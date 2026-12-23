@@ -450,19 +450,29 @@ pub struct Smoother {
 
 impl Smoother {
     /// Blends `frame` in place toward the new colours. `dt_ms` is the time since the
-    /// previous call; `tau_ms` 0 disables smoothing.
-    pub fn apply(&mut self, frame: &mut [Rgb], dt_ms: f32, tau_ms: u32) {
+    /// previous call; `tau_ms` 0 disables smoothing. Returns whether every light has
+    /// arrived: calling again with the same input would give the same output.
+    pub fn apply(&mut self, frame: &mut [Rgb], dt_ms: f32, tau_ms: u32) -> bool {
         if tau_ms == 0 || self.state.len() != frame.len() {
-            self.state = frame.iter().map(|c| c.map(f32::from)).collect();
-            return;
+            self.state.clear();
+            self.state.extend(frame.iter().map(|c| c.map(f32::from)));
+            return true;
         }
         let k = 1.0 - (-dt_ms.max(0.0) / tau_ms as f32).exp();
+        let mut settled = true;
         for (state, out) in self.state.iter_mut().zip(frame.iter_mut()) {
             for i in 0..3 {
-                state[i] += (f32::from(out[i]) - state[i]) * k;
-                out[i] = state[i].round() as u8;
+                let target = f32::from(out[i]);
+                state[i] += (target - state[i]) * k;
+                if (target - state[i]).abs() < 0.5 {
+                    state[i] = target;
+                } else {
+                    settled = false;
+                    out[i] = state[i].round() as u8;
+                }
             }
         }
+        settled
     }
 
     pub fn reset(&mut self) {
@@ -1006,15 +1016,18 @@ mod tests {
     fn smoother_converges_and_resets_on_resize() {
         let mut smoother = Smoother::default();
         let mut frame = vec![[0u8; 3]];
-        smoother.apply(&mut frame, 16.0, 100);
+        assert!(smoother.apply(&mut frame, 16.0, 100), "first frame lands");
         let mut frame = vec![[255u8; 3]];
-        smoother.apply(&mut frame, 16.0, 100);
+        assert!(!smoother.apply(&mut frame, 16.0, 100), "still moving");
         assert!(frame[0][0] > 20 && frame[0][0] < 60);
-        for _ in 0..100 {
-            frame[0] = [255; 3];
-            smoother.apply(&mut frame, 16.0, 100);
-        }
-        assert_eq!(frame[0], [255; 3]);
+        let steps = (0..100)
+            .position(|_| {
+                frame[0] = [255; 3];
+                smoother.apply(&mut frame, 16.0, 100)
+            })
+            .expect("settles");
+        assert!(steps > 10, "{steps}");
+        assert_eq!(frame[0], [255; 3], "settled means exactly there");
         let mut two = vec![[1u8; 3]; 2];
         smoother.apply(&mut two, 16.0, 100);
         assert_eq!(two, vec![[1; 3]; 2]);
