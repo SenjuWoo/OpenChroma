@@ -1,7 +1,7 @@
 //! ASUS Aura USB mainboard LED controllers (0B05:19AF on the ROG STRIX B850-F).
 //! Notes: docs/protocols/asus-aura.md.
 
-use super::io::{Io, await_reply, drain, hex};
+use super::io::{Blocks, Io, await_reply, drain, hex};
 use super::{Fault, PartSpec, Protocol, home, vertical_points};
 
 /// Default (centre, extent) for ARGB header parts 1..3 on the desk canvas.
@@ -17,7 +17,7 @@ fn horizontal_points(count: usize) -> Vec<[f32; 2]> {
         .collect()
 }
 use chroma_core::{DeviceSettings, Kind, PartInfo, Rgb};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const REPORT_LEN: usize = 65;
 /// Every report starts with report id 0xEC.
@@ -170,6 +170,8 @@ pub struct Aura {
     chains: Vec<Vec<chroma_core::components::Component>>,
     /// Whether each ARGB channel has been switched to direct mode on this handle.
     direct: Vec<bool>,
+    /// What every channel shows: the mainboard channel first, then the ARGB channels.
+    shown: Blocks,
 }
 
 impl Aura {
@@ -185,9 +187,26 @@ impl Aura {
             lengths: Vec::new(),
             chains: Vec::new(),
             direct: Vec::new(),
+            shown: Blocks::default(),
         };
         aura.adopt(layout.fallback);
         aura
+    }
+
+    /// Sends `colors` to a channel unless it already shows them.
+    fn show(
+        &mut self,
+        io: &mut dyn Io,
+        block: usize,
+        channel: u8,
+        colors: &[Rgb],
+    ) -> Result<(), Fault> {
+        let now = Instant::now();
+        if self.shown.due(block, colors, now) {
+            send_channel(io, channel, colors)?;
+            self.shown.sent(block, colors, now);
+        }
+        Ok(())
     }
 
     fn adopt(&mut self, topology: Topology) {
@@ -314,6 +333,7 @@ impl Protocol for Aura {
     }
 
     fn init(&mut self, io: &mut dyn Io) -> Result<(), Fault> {
+        self.shown.forget();
         if self.layout.gen1_init {
             io.write(&padded(&GEN1_INIT))?;
         }
@@ -335,7 +355,7 @@ impl Protocol for Aura {
         // Inventory order: onboard, 12 V headers (both on the mainboard channel, in
         // that wire order), then each ARGB channel.
         let fixed = self.topology.mainboard_leds().min(frame.len());
-        send_channel(io, MAINBOARD_DIRECT, &frame[..fixed])?;
+        self.show(io, 0, MAINBOARD_DIRECT, &frame[..fixed])?;
         let (_, argb) = self.effect_channels();
         let mut offset = fixed;
         for c in 0..self.lengths.len() {
@@ -344,7 +364,7 @@ impl Protocol for Aura {
                 // Switched off while driven: blank it once instead of freezing on the
                 // last frame. After a restart it shows its own firmware effect again.
                 if self.direct[c] {
-                    send_channel(io, c as u8, &[[0, 0, 0]; MAX_STRIP as usize])?;
+                    self.show(io, c + 1, c as u8, &[[0, 0, 0]; MAX_STRIP as usize])?;
                     self.direct[c] = false;
                 }
                 continue;
@@ -352,9 +372,10 @@ impl Protocol for Aura {
             if !self.direct[c] {
                 io.write(&effect_direct(argb[c]))?;
                 self.direct[c] = true;
+                self.shown.forget_block(c + 1);
             }
             let end = (offset + length).min(frame.len());
-            send_channel(io, c as u8, &frame[offset..end])?;
+            self.show(io, c + 1, c as u8, &frame[offset..end])?;
             offset = end;
         }
         Ok(())
@@ -798,8 +819,20 @@ mod tests {
         assert_eq!(&writes[3][..6], &[0xec, 0x40, 0x01, 20, 20, 24]);
         assert_eq!(&writes[4][..6], &[0xec, 0x40, 0x81, 40, 5, 44]);
         assert_eq!(writes.len(), 5);
-        // The next frame does not repeat the mode switch.
+        // The next frame does not repeat the mode switch, and a channel that already
+        // shows its colours is left alone.
         let mut io = MockIo::new();
+        let mut frame = frame;
+        frame[4 + 44] = [0, 0, 1];
+        aura.write(&mut io, &frame).unwrap();
+        assert!(io.writes().iter().all(|w| w[1] == 0x40 && w[2] & 0x7f == 1));
+        assert_eq!(io.writes().len(), 3);
+        io.clear();
+        aura.write(&mut io, &frame).unwrap();
+        assert!(io.writes().is_empty());
+        // After a resume every channel is sent again.
+        aura.init(&mut io).unwrap();
+        io.clear();
         aura.write(&mut io, &frame).unwrap();
         assert_eq!(io.writes().len(), 4);
     }

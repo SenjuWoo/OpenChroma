@@ -4,7 +4,7 @@
 //! docs/protocols/logitech-g560.md and docs/protocols/experimental-candidates.md
 //! section 3.
 
-use super::io::{Io, await_reply, drain};
+use super::io::{Blocks, Io, await_reply, drain};
 use super::{Fault, PartSpec, Protocol, vertical_points};
 use chroma_core::{Kind, PartInfo, Rgb};
 use std::thread;
@@ -77,6 +77,7 @@ pub static G560: SpeakerLayout = SpeakerLayout {
 pub struct Speakers {
     layout: &'static SpeakerLayout,
     last_packet: Option<Instant>,
+    zones: Blocks,
     protocol: Option<(u8, u8)>,
 }
 
@@ -85,6 +86,7 @@ impl Speakers {
         Self {
             layout,
             last_packet: None,
+            zones: Blocks::default(),
             protocol: None,
         }
     }
@@ -158,11 +160,15 @@ impl Protocol for Speakers {
 
     fn init(&mut self, _io: &mut dyn Io) -> Result<(), Fault> {
         // Every zone packet carries a complete fixed-colour effect; no mode switch.
+        self.zones.forget();
         Ok(())
     }
 
     fn write(&mut self, io: &mut dyn Io, frame: &[Rgb]) -> Result<(), Fault> {
         for (zone, color) in wire_order(&self.layout.zones, frame) {
+            if !self.zones.due(zone.into(), &[color], Instant::now()) {
+                continue;
+            }
             if let Some(last) = self.last_packet {
                 let gap = PACKET_GAP.saturating_sub(last.elapsed());
                 if !gap.is_zero() {
@@ -170,9 +176,11 @@ impl Protocol for Speakers {
                 }
             }
             let packet = zone_packet(self.layout.feature_index, self.layout.function, zone, color);
+            let now = Instant::now();
             let result = io.write(&packet);
             self.last_packet = Some(Instant::now());
             result?;
+            self.zones.sent(zone.into(), &[color], now);
         }
         Ok(())
     }
@@ -558,6 +566,24 @@ mod tests {
         assert_eq!(&packet[..10], &[0x11, 0xff, 4, 0x3e, 2, 1, 1, 2, 3, 2]);
         assert!(packet[10..].iter().all(|&b| b == 0));
         assert_eq!(packet.len(), 20);
+    }
+
+    #[test]
+    fn speakers_send_only_zones_that_changed() {
+        let mut speakers = Speakers::new(&G560);
+        let mut io = MockIo::new();
+        let mut frame = [[1, 1, 1], [2, 2, 2], [3, 3, 3], [4, 4, 4]];
+        speakers.write(&mut io, &frame).unwrap();
+        assert_eq!(io.writes().len(), 4);
+        io.clear();
+        frame[1] = [9, 9, 9];
+        speakers.write(&mut io, &frame).unwrap();
+        // Inventory light 1 (left rear) is wire zone 2.
+        assert_eq!(io.writes(), [&zone_packet(4, 0x3e, 2, [9, 9, 9])[..]]);
+        io.clear();
+        speakers.init(&mut io).unwrap();
+        speakers.write(&mut io, &frame).unwrap();
+        assert_eq!(io.writes().len(), 4, "everything after a resume");
     }
 
     #[test]

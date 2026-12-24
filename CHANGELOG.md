@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.7.0 - 2026-12-24
+
+### Fixed
+- **Screen sync no longer flickers with low-fps windows.** Lights used to jump with every picture of a choppy window, video or game, worst on speakers, which take only about 14 colours a second. The new **Flicker guard** notices low frame rates and repeated flashing for each light and fades over them. In a side-by-side run with a 10 fps window, the speakers' jumps between two updates fell from 47 levels to 2 at most.
+- Dark colours between two brightness levels no longer blink.
+- Slow devices take every captured picture into account instead of whichever one was there when they were ready.
+- On-top layers now also show on speaker lights that have their own screen area.
+
+### Added
+- **Flicker guard** switch under the Screen effect's Smoothing slider, on by default. Fluent pictures stay as quick as your Smoothing setting makes them, and so does a single change such as switching windows.
+- Smoothing, Flicker guard and Display also show when only one device, a custom effect or an on-top layer uses the screen colours.
+
+### Changed
+- ASUS boards and Logitech G560 speakers are sent only the headers and zones whose colours changed. A board with some still headers now refreshes the moving ones up to twice as often.
+- The studio's preview fades between the engine's pictures instead of stepping ten times a second.
+- Updated the image and error-handling libraries the studio is built with.
+- Smoothing applies to the screen colours only, so key ripples and starlight on top of them stay crisp.
+
 ## 0.6.0 - 2026-12-22
 
 ### Fixed

@@ -341,6 +341,9 @@ pub struct Frame<'a> {
     /// Wall clock in ms, for exact event ages.
     pub now_ms: u64,
     pub grid: &'a [Rgb],
+    /// Screen colour per light of the device being rendered, already averaged and
+    /// smoothed ([`crate::screen::Follower`]). Empty: sampled from `grid`.
+    pub lights: &'a [Rgb],
     pub keys: &'a [KeyEvent],
     pub audio: Audio,
 }
@@ -352,6 +355,7 @@ impl<'a> Frame<'a> {
             time,
             now_ms,
             grid: &[],
+            lights: &[],
             keys: &[],
             audio: Audio::default(),
         }
@@ -368,6 +372,17 @@ pub struct Led {
     pub kind: Kind,
     /// Half-size of the screen area this LED samples.
     pub spread: [f32; 2],
+    /// The screen colour of this LED when it is already known.
+    pub screen: Option<Rgb>,
+}
+
+impl Led {
+    /// The part of the screen this LED samples, `[x0, y0, x1, y1]`.
+    pub fn screen_area(&self) -> [f32; 4] {
+        let (x, y) = (self.x.clamp(0.0, 1.0), self.y.clamp(0.0, 1.0));
+        let s = self.spread;
+        [x - s[0], y - s[1], x + s[0], y + s[1]]
+    }
 }
 
 /// What a program reads, so workers can sleep when nothing can change.
@@ -1194,11 +1209,9 @@ impl Ready {
                 let intensity = 0.76 + 0.24 * (x * 5.8 - y * 4.7 + t).sin();
                 mix([0; 3], mix(a, b, k), intensity)
             }
-            Ready::Screen => {
-                let (x, y) = (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
-                let s = led.spread;
-                average(frame.grid, [x - s[0], y - s[1], x + s[0], y + s[1]])
-            }
+            Ready::Screen => led
+                .screen
+                .unwrap_or_else(|| average(frame.grid, led.screen_area())),
             Ready::Gradient {
                 ref stops,
                 shape,
@@ -1394,6 +1407,7 @@ mod tests {
             seed,
             kind: Kind::Keyboard,
             spread: [0.04, 0.07],
+            screen: None,
         }
     }
 
@@ -1598,6 +1612,7 @@ mod tests {
                 time: f(0.0, 86_400.0),
                 now_ms: 1000,
                 grid: &grid,
+                lights: &[],
                 keys: &keys,
                 audio,
             };
@@ -1639,6 +1654,7 @@ mod tests {
                     seed: 1,
                     kind: Kind::Keyboard,
                     spread: [0.0, 0.0],
+                    screen: None,
                 },
                 &frame,
             )

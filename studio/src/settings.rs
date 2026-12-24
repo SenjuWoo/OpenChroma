@@ -651,6 +651,7 @@ pub fn reset_look(scene: &mut chroma_core::Scene) {
     scene.brightness = d.brightness;
     scene.speed = d.speed;
     scene.smoothing_ms = d.smoothing_ms;
+    scene.flicker_guard = d.flicker_guard;
     scene.custom = None;
     scene.custom_name.clear();
     scene.overlays.clear();

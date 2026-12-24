@@ -6,11 +6,12 @@
 //! stderr instead of being sent.
 
 use super::Fault;
+use chroma_core::Rgb;
 use hidapi::{HidApi, HidDevice, HidError};
 use std::collections::VecDeque;
 use std::ffi::CStr;
 use std::fmt::Write as _;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Transport operations a protocol family may use.
 pub trait Io: Send {
@@ -210,6 +211,12 @@ pub struct MockIo {
 }
 
 impl MockIo {
+    /// Forgets what was written so far.
+    #[cfg(test)]
+    pub fn clear(&mut self) {
+        self.sent.clear();
+    }
+
     /// Silent mock that records everything (tests).
     #[cfg(test)]
     pub fn new() -> Self {
@@ -334,9 +341,72 @@ impl Io for MockIo {
     }
 }
 
+/// Remembers what each independent block of a device (a channel, a zone) was last sent,
+/// so a frame costs only the blocks that differ. Unchanged blocks are due again after
+/// [`Blocks::REFRESH`], which repairs what another program or the firmware changed.
+#[derive(Default)]
+pub struct Blocks(Vec<Option<(Instant, Vec<Rgb>)>>);
+
+impl Blocks {
+    ///
+    /// Half the worker's keep-alive: a block that is still young when its neighbours
+    /// change waits for the keep-alive after that, 3 s at most.
+    pub const REFRESH: Duration = Duration::from_secs(1);
+
+    /// Whether block `index` has to be sent to show `colors`.
+    pub fn due(&self, index: usize, colors: &[Rgb], now: Instant) -> bool {
+        !matches!(self.0.get(index), Some(Some((at, last)))
+            if last == colors && now.saturating_duration_since(*at) < Self::REFRESH)
+    }
+
+    /// Block `index` was sent at `now`.
+    pub fn sent(&mut self, index: usize, colors: &[Rgb], now: Instant) {
+        if self.0.len() <= index {
+            self.0.resize(index + 1, None);
+        }
+        let (at, last) = self.0[index].get_or_insert_with(|| (now, Vec::new()));
+        *at = now;
+        last.clear();
+        last.extend_from_slice(colors);
+    }
+
+    /// Block `index` may show anything: send it next time.
+    pub fn forget_block(&mut self, index: usize) {
+        if let Some(block) = self.0.get_mut(index) {
+            *block = None;
+        }
+    }
+
+    /// The device may show anything: send everything next time.
+    pub fn forget(&mut self) {
+        self.0.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocks_are_due_when_they_differ_or_age() {
+        let (mut blocks, now) = (Blocks::default(), Instant::now());
+        let (a, b) = ([[1, 2, 3]; 2], [[4, 5, 6]; 2]);
+        assert!(blocks.due(1, &a, now), "never sent");
+        blocks.sent(1, &a, now);
+        assert!(blocks.due(0, &a, now), "another block");
+        assert!(!blocks.due(1, &a, now));
+        assert!(blocks.due(1, &b, now), "another colour");
+        assert!(blocks.due(1, &a[..1], now), "another length");
+        assert!(blocks.due(1, &a, now + Blocks::REFRESH));
+        blocks.sent(1, &b, now);
+        assert!(!blocks.due(1, &b, now));
+        blocks.forget_block(1);
+        blocks.forget_block(7);
+        assert!(blocks.due(1, &b, now));
+        blocks.sent(1, &b, now);
+        blocks.forget();
+        assert!(blocks.due(1, &b, now));
+    }
 
     #[test]
     fn windows_errors_map_to_faults() {

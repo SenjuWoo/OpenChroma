@@ -128,12 +128,25 @@ impl Studio {
                     self.changed();
                 }
             }
-            if effect == Effect::Screen {
+            if self.cfg.scene.programs().needs().screen {
+                if effect != Effect::Screen {
+                    widgets::section(ui, "Screen colours");
+                }
                 let mut sm = self.cfg.scene.smoothing_ms as f32;
                 if widgets::slider(ui, "Smoothing", &mut sm, 0.0..=500.0, |v| {
                     format!("{v:.0} ms")
                 }) {
                     self.cfg.scene.smoothing_ms = sm.round() as u32;
+                    self.changed();
+                }
+                let mut guard = self.cfg.scene.flicker_guard;
+                if widgets::row(ui, "Flicker guard", |ui| widgets::toggle(ui, &mut guard))
+                    .on_hover_text(
+                        "Fades over low-fps windows, flashing and flicker. Fluent pictures stay as quick as Smoothing sets them.",
+                    )
+                    .changed()
+                {
+                    self.cfg.scene.flicker_guard = guard;
                     self.changed();
                 }
                 ui.label(

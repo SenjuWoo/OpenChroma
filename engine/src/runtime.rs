@@ -9,9 +9,10 @@ use crate::{
 };
 use chroma_core::{
     Audio, Config, Control, DeviceInfo, DeviceSettings, DeviceState, DeviceStatus, Effect, Frame,
-    Inventory, KeyEvent, NeedsMsg, Override, Programs, Rgb, Scene, Smoother, Status,
+    Inventory, KeyEvent, NeedsMsg, Override, Programs, Rgb, Scene, Status,
     bus::{Event, Instance},
     ipc,
+    screen::{Follower, Motion, Pictures},
 };
 use std::{
     collections::BTreeMap,
@@ -47,8 +48,7 @@ struct Shared {
     enabled: AtomicBool,
     generation: Mutex<u64>,
     changed: Condvar,
-    /// Latest fresh screen grid; empty when capture is off or stale.
-    grid: RwLock<Vec<Rgb>>,
+    picture: RwLock<Picture>,
     /// Bumped on resume/recover: workers re-run `init`.
     reinit: AtomicU64,
     stop: AtomicBool,
@@ -71,6 +71,15 @@ fn frame_interval(own: Duration, kind: chroma_core::Kind, saver: bool) -> Durati
     own.max(floor)
 }
 
+/// What the capture helper delivered.
+#[derive(Default)]
+struct Picture {
+    /// Latest fresh screen grid; empty when capture is off or stale.
+    grid: Vec<Rgb>,
+    /// The last few of them, ready for area averages.
+    recent: Pictures,
+}
+
 /// Per-frame inputs other than the clock and the screen grid.
 #[derive(Default)]
 struct FrameInputs {
@@ -79,6 +88,38 @@ struct FrameInputs {
 }
 
 impl Shared {
+    fn new(scene: Scene, enabled: bool, saver: bool) -> Self {
+        Self {
+            start: Instant::now(),
+            program: RwLock::new(Arc::new(scene.programs())),
+            inputs: RwLock::new(Arc::new(FrameInputs::default())),
+            scene: RwLock::new(Arc::new(scene)),
+            enabled: AtomicBool::new(enabled),
+            generation: Mutex::new(0),
+            changed: Condvar::new(),
+            picture: RwLock::new(Picture::default()),
+            reinit: AtomicU64::new(0),
+            saver: AtomicBool::new(saver),
+            suspended: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+        }
+    }
+
+    /// Takes in the newest screen grid (empty: no fresh one) and wakes the workers when
+    /// the picture differs.
+    fn set_grid(&self, cells: &[Rgb]) {
+        if self.picture.read().unwrap().grid == cells {
+            return;
+        }
+        {
+            let mut picture = self.picture.write().unwrap();
+            picture.grid.clear();
+            picture.grid.extend_from_slice(cells);
+            picture.recent.push(Instant::now(), cells);
+        }
+        self.notify();
+    }
+
     fn notify(&self) {
         *self.generation.lock().unwrap() += 1;
         self.changed.notify_all();
@@ -188,12 +229,23 @@ fn run_worker(
     report: Arc<Mutex<Report>>,
 ) -> Option<Fault> {
     let key = candidate.key.clone();
-    let mut device = match candidate.open(mode) {
+    let device = match candidate.open(mode) {
         Ok(device) => device,
         Err(fault) => return Some(fault),
     };
     drop(candidate);
-    let mut settings = shared.scene.read().unwrap().device_settings(&key);
+    drive(&key, device, &shared, &stop, &report)
+}
+
+/// Lights one open device until it is stopped (`None`) or fails.
+fn drive(
+    key: &str,
+    mut device: Box<dyn devices::Device>,
+    shared: &Shared,
+    stop: &AtomicBool,
+    report: &Mutex<Report>,
+) -> Option<Fault> {
+    let mut settings = shared.scene.read().unwrap().device_settings(key);
     device.configure(&settings);
     let mut info = device.info();
     let set_info = |info: &DeviceInfo| {
@@ -211,10 +263,12 @@ fn run_worker(
     }
     let mut frame: Vec<Rgb> = Vec::with_capacity(info.led_count());
     let mut sent: Vec<Rgb> = Vec::new();
-    let mut smoother = Smoother::default();
+    let mut follower = Follower::default();
+    // Colour and screen area of every light, for the scene the areas were made for.
+    let (mut lights, mut areas) = (Vec::new(), Vec::new());
+    let mut areas_of: Option<Arc<Scene>> = None;
+    let mut pictures_seen = 0;
     let mut last_write: Option<Instant> = None;
-    // When the previous frame was drawn, while the picture was still moving.
-    let mut last_tick: Option<Instant> = None;
     // Start of the last frame that was written; the pace counts from here because some
     // devices take most of their interval to accept a write.
     let mut pace = Instant::now();
@@ -229,15 +283,15 @@ fn run_worker(
         let generation = shared.generation();
         let scene = shared.scene.read().unwrap().clone();
         let programs = shared.program.read().unwrap().clone();
-        let program = programs.for_device(&key);
+        let program = programs.for_device(key);
         let extra = shared.inputs.read().unwrap().clone();
-        let current = scene.devices.get(&key);
+        let current = scene.devices.get(key);
         if current.unwrap_or(&DeviceSettings::default()) != &settings {
             settings = current.cloned().unwrap_or_default();
             if device.configure(&settings) {
                 info = device.info();
                 set_info(&info);
-                smoother.reset();
+                areas_of = None;
                 sent.clear();
             }
         }
@@ -251,9 +305,37 @@ fn run_worker(
         }
 
         let enabled = shared.enabled.load(Relaxed) && !shared.suspended.load(Relaxed);
-        let grid = shared.grid.read().unwrap();
+        let interval = frame_interval(device.min_interval(), info.kind, shared.saver.load(Relaxed));
+        let mut settled = true;
+        if enabled && program.needs().screen {
+            let motion = Motion {
+                smoothing_ms: scene.smoothing_ms,
+                guard: scene.flicker_guard,
+            };
+            let picture = shared.picture.read().unwrap();
+            let count = picture.recent.count();
+            if areas_of.as_ref().is_none_or(|s| !Arc::ptr_eq(s, &scene)) {
+                scene.screen_areas(&info, &mut areas);
+                areas_of = Some(scene.clone());
+                // Look at the newest picture again with the new areas.
+                pictures_seen = pictures_seen.min(count.saturating_sub(1));
+            }
+            for (at, sums) in picture.recent.since(pictures_seen) {
+                follower.feed(at, motion, areas.iter().map(|area| sums.mean(*area)));
+            }
+            pictures_seen = count;
+            drop(picture);
+            let ahead = interval.as_secs_f32() / 2.0;
+            settled = follower.look(Instant::now(), ahead, motion, &mut lights);
+        } else if pictures_seen != u64::MAX {
+            areas_of = None;
+            follower.reset();
+            lights.clear();
+            // Later, start from the picture of that moment.
+            pictures_seen = u64::MAX;
+        }
         let input = Frame {
-            grid: &grid,
+            lights: &lights,
             keys: &extra.keys,
             audio: extra.audio,
             ..Frame::at(chroma_core::clock_secs(), chroma_core::now_ms())
@@ -265,21 +347,10 @@ fn run_worker(
             frame.clear();
             frame.resize(info.led_count(), [0; 3]);
         }
-        drop(grid);
-        let interval = frame_interval(device.min_interval(), info.kind, shared.saver.load(Relaxed));
-        let settled = if enabled && program.needs().screen {
-            // The first frame after a rest starts the fade instead of skipping it.
-            let dt = last_tick.map_or(interval, |t| tick.duration_since(t));
-            smoother.apply(&mut frame, dt.as_secs_f32() * 1000.0, scene.smoothing_ms)
-        } else {
-            smoother.reset();
-            true
-        };
         chroma_core::apply_part_output(&info, &settings, &mut frame);
         // At rest nothing changes until a new scene, screen grid, key press or sound,
         // and each of those wakes the worker.
         let moving = animated || !settled;
-        last_tick = moving.then_some(tick);
 
         let due = last_write.is_none_or(|t| t.elapsed() >= KEEPALIVE);
         if frame != sent || due {
@@ -454,20 +525,7 @@ impl Engine {
         if let Some(effect) = opts.effect {
             scene.effect = effect;
         }
-        let shared = Arc::new(Shared {
-            start: Instant::now(),
-            program: RwLock::new(Arc::new(scene.programs())),
-            inputs: RwLock::new(Arc::new(FrameInputs::default())),
-            scene: RwLock::new(Arc::new(scene)),
-            enabled: AtomicBool::new(cfg.enabled),
-            generation: Mutex::new(0),
-            changed: Condvar::new(),
-            grid: RwLock::new(Vec::new()),
-            reinit: AtomicU64::new(0),
-            saver: AtomicBool::new(cfg.power_saver),
-            suspended: AtomicBool::new(false),
-            stop: AtomicBool::new(false),
-        });
+        let shared = Arc::new(Shared::new(scene, cfg.enabled, cfg.power_saver));
         Ok(Self {
             opts,
             shared,
@@ -505,21 +563,6 @@ impl Engine {
                 .log
                 .write(&format!("motherboard RGB LED switch: {why}")),
         }
-    }
-
-    /// Takes the newest screen grid (`None`: no fresh one) and wakes the workers when
-    /// the picture differs.
-    fn set_grid(&self, cells: Option<&[Rgb]>) {
-        let cells = cells.unwrap_or_default();
-        if self.shared.grid.read().unwrap().as_slice() == cells {
-            return;
-        }
-        {
-            let mut grid = self.shared.grid.write().unwrap();
-            grid.clear();
-            grid.extend_from_slice(cells);
-        }
-        self.shared.notify();
     }
 
     /// Publishes the user's scene with any override composed over it.
@@ -778,7 +821,7 @@ impl Engine {
                 keys: enabled && needs.keys,
                 audio: listening,
             });
-            self.set_grid(supervisor.poll());
+            self.shared.set_grid(supervisor.poll().unwrap_or_default());
 
             if self.inventory_dirty {
                 self.collect_inventory();
@@ -1044,7 +1087,7 @@ impl Engine {
             displays: displays.to_vec(),
             warnings: self.warnings.clone(),
             grid: if screen {
-                self.shared.grid.read().unwrap().clone()
+                self.shared.picture.read().unwrap().grid.clone()
             } else {
                 Vec::new()
             },
@@ -1204,6 +1247,133 @@ mod tests {
             DeviceState::Rejected
         );
         assert_eq!(fault_state(&Fault::Timeout), DeviceState::Error);
+    }
+}
+
+/// The whole way from captured pictures to a slow device, in real time.
+#[cfg(test)]
+mod screen_tests {
+    use super::*;
+    use chroma_core::{GRID_CELLS, Kind, PartInfo};
+
+    type Written = Arc<Mutex<Vec<(Instant, Rgb)>>>;
+
+    /// Speakers that take a frame every 64 ms and keep what they were sent.
+    struct Speakers(Written);
+
+    impl devices::Device for Speakers {
+        fn info(&self) -> DeviceInfo {
+            DeviceInfo {
+                key: "speakers".into(),
+                kind: Kind::Speaker,
+                parts: vec![PartInfo {
+                    key: "left".into(),
+                    spread: [0.15, 0.19],
+                    points: vec![[0.5, 0.5]],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+        }
+        fn configure(&mut self, _: &DeviceSettings) -> bool {
+            false
+        }
+        fn init(&mut self) -> Result<(), Fault> {
+            Ok(())
+        }
+        fn write(&mut self, frame: &[Rgb]) -> Result<(), Fault> {
+            self.0.lock().unwrap().push((Instant::now(), frame[0]));
+            Ok(())
+        }
+        fn min_interval(&self) -> Duration {
+            Duration::from_millis(64)
+        }
+    }
+
+    /// Shows `pictures` grey levels, `every` apart, then keeps the last one for a while.
+    /// Returns when each picture came and what the speakers were sent.
+    fn play(guard: bool, every: Duration, pictures: &[u8]) -> (Vec<Instant>, Vec<(Instant, u8)>) {
+        let scene = Scene {
+            effect: Effect::Screen,
+            brightness: 1.0,
+            smoothing_ms: 11,
+            flicker_guard: guard,
+            ..Scene::default()
+        };
+        let shared = Arc::new(Shared::new(scene, true, false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let written = Written::default();
+        let worker = {
+            let (shared, stop) = (shared.clone(), stop.clone());
+            let device = Box::new(Speakers(written.clone()));
+            let report = Mutex::new(Report {
+                status: DeviceStatus::default(),
+                info: None,
+                info_seq: 0,
+            });
+            thread::spawn(move || drive("speakers", device, &shared, &stop, &report).is_none())
+        };
+        let mut shown = Vec::new();
+        for &level in pictures {
+            shared.set_grid(&[[level; 3]; GRID_CELLS]);
+            shown.push(Instant::now());
+            thread::sleep(every);
+        }
+        // Until the lights are there, longer on a busy PC.
+        let last = pictures.last().copied();
+        for _ in 0..80 {
+            thread::sleep(Duration::from_millis(100));
+            if written.lock().unwrap().last().map(|w| w.1[0]) == last {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(1200));
+        stop.store(true, Relaxed);
+        shared.notify();
+        assert!(worker.join().unwrap());
+        let written = written.lock().unwrap();
+        (shown, written.iter().map(|(at, c)| (*at, c[0])).collect())
+    }
+
+    #[test]
+    fn slow_speakers_do_not_flicker_with_a_low_fps_window() {
+        let pictures: Vec<u8> = (0..20).map(|n| [60, 180][n % 2]).chain([200]).collect();
+        let every = Duration::from_millis(100);
+        let run = |guard| {
+            thread::spawn({
+                let pictures = pictures.clone();
+                move || play(guard, every, &pictures)
+            })
+        };
+        let (on, off) = (run(true), run(false));
+        let jump = |(shown, written): &(Vec<Instant>, Vec<(Instant, u8)>)| {
+            // From the first half second (detection) to the last flip.
+            let during = |at: &Instant| (shown[5]..shown[20]).contains(at);
+            let levels: Vec<u8> = written
+                .iter()
+                .filter(|(at, _)| during(at))
+                .map(|w| w.1)
+                .collect();
+            assert!(levels.len() >= 3, "{levels:?}");
+            levels.windows(2).map(|w| w[0].abs_diff(w[1])).max()
+        };
+        let (on, off) = (on.join().unwrap(), off.join().unwrap());
+        assert!(jump(&off) >= Some(80), "without the guard: {off:?}");
+        assert!(jump(&on) <= Some(24), "with the guard: {on:?}");
+        for (_, written) in [&on, &off] {
+            assert_eq!(written.last().unwrap().1, 200, "arrives in the end");
+        }
+    }
+
+    #[test]
+    fn a_single_change_after_a_still_picture_is_quick() {
+        let (shown, written) = play(true, Duration::from_millis(1200), &[40, 200]);
+        let there = written.iter().find(|w| w.1 >= 195).unwrap().0;
+        let took = there - shown[1];
+        assert!(took < Duration::from_millis(400), "{took:?}: {written:?}");
+        // At rest only the keep-alive writes.
+        let still = written.iter().filter(|w| w.0 > there).count();
+        assert!(still <= 3, "{written:?}");
     }
 }
 

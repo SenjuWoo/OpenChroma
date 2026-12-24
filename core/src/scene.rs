@@ -51,6 +51,7 @@ impl Default for Scene {
             brightness: 0.72,
             speed: 1.0,
             smoothing_ms: 85,
+            flicker_guard: true,
             display: 0,
             placements: Default::default(),
             devices: Default::default(),
@@ -367,14 +368,46 @@ impl Scene {
         let override_color = settings.and_then(|s| s.color_override);
         let balance = settings.map_or(crate::NEUTRAL_BALANCE, |s| s.balance);
         let neutral = balance == crate::NEUTRAL_BALANCE;
-        let screen = settings
-            .and_then(|s| s.look.as_ref())
-            .map_or(self.effect, |l| l.effect)
-            == Effect::Screen;
-        let regions = settings
-            .filter(|_| screen)
-            .map(|s| &s.screen_regions)
-            .filter(|r| !r.is_empty());
+        let regions = self.screen_regions(device);
+        self.each_light(device, |index, mut led| {
+            let painted = settings.and_then(|s| s.led_colors.get(&index)).copied();
+            let color = painted.or(override_color).unwrap_or_else(|| {
+                led.screen = frame.lights.get(index as usize).copied().or_else(|| {
+                    let region = regions?.get(&index)?;
+                    Some(average(frame.grid, *region))
+                });
+                program.sample(&led, frame)
+            });
+            let color = scale(color, gain);
+            out.push(if neutral {
+                color
+            } else {
+                balanced(color, balance)
+            });
+        });
+    }
+
+    /// The screen area of every light of `device` in wire order: the user's own area
+    /// under the Screen effect, else the spot the light sits on.
+    pub fn screen_areas(&self, device: &DeviceInfo, out: &mut Vec<[f32; 4]>) {
+        out.clear();
+        let regions = self.screen_regions(device);
+        self.each_light(device, |index, led| {
+            let own = regions.and_then(|r| r.get(&index)).copied();
+            out.push(own.unwrap_or_else(|| led.screen_area()));
+        });
+    }
+
+    /// The user's screen areas for `device`, which only the Screen effect uses.
+    fn screen_regions(&self, device: &DeviceInfo) -> Option<&BTreeMap<u32, [f32; 4]>> {
+        let settings = self.devices.get(&device.key)?;
+        (self.effect_on(&device.key) == Effect::Screen && !settings.screen_regions.is_empty())
+            .then_some(&settings.screen_regions)
+    }
+
+    /// Calls `each` with the index and the spot of every light of `device`, in wire order.
+    fn each_light(&self, device: &DeviceInfo, mut each: impl FnMut(u32, Led)) {
+        let settings = self.devices.get(&device.key);
         // A follower samples at its leader's place with its leader's sparkle seeds.
         let leader = settings.and_then(|s| s.follow.as_deref());
         let seed_key = leader.unwrap_or(&device.key);
@@ -399,30 +432,16 @@ impl Scene {
                 part.kind
             };
             for &point in &part.points {
-                let painted = settings.and_then(|s| s.led_colors.get(&index));
-                let color = if let Some(&color) = painted {
-                    color
-                } else if let Some(color) = override_color {
-                    color
-                } else if let Some(&region) = regions.and_then(|r| r.get(&index)) {
-                    average(frame.grid, region)
-                } else {
-                    let [x, y] = map_point(place, extent, point);
-                    let led = Led {
-                        x,
-                        y,
-                        seed: effect::led_seed(seed_key, index),
-                        kind,
-                        spread: part.spread,
-                    };
-                    program.sample(&led, frame)
+                let [x, y] = map_point(place, extent, point);
+                let led = Led {
+                    x,
+                    y,
+                    seed: effect::led_seed(seed_key, index),
+                    kind,
+                    spread: part.spread,
+                    screen: None,
                 };
-                let color = scale(color, gain);
-                out.push(if neutral {
-                    color
-                } else {
-                    balanced(color, balance)
-                });
+                each(index, led);
                 index += 1;
             }
         }
@@ -439,44 +458,7 @@ pub fn preview_led(x: f32, y: f32) -> Led {
         seed: effect::hash(qx ^ qy.rotate_left(13)),
         kind: Kind::Generic,
         spread: [0.041, 0.07],
-    }
-}
-
-/// Exponential smoothing for Screen frames so LEDs fade instead of flickering.
-#[derive(Default)]
-pub struct Smoother {
-    state: Vec<[f32; 3]>,
-}
-
-impl Smoother {
-    /// Blends `frame` in place toward the new colours. `dt_ms` is the time since the
-    /// previous call; `tau_ms` 0 disables smoothing. Returns whether every light has
-    /// arrived: calling again with the same input would give the same output.
-    pub fn apply(&mut self, frame: &mut [Rgb], dt_ms: f32, tau_ms: u32) -> bool {
-        if tau_ms == 0 || self.state.len() != frame.len() {
-            self.state.clear();
-            self.state.extend(frame.iter().map(|c| c.map(f32::from)));
-            return true;
-        }
-        let k = 1.0 - (-dt_ms.max(0.0) / tau_ms as f32).exp();
-        let mut settled = true;
-        for (state, out) in self.state.iter_mut().zip(frame.iter_mut()) {
-            for i in 0..3 {
-                let target = f32::from(out[i]);
-                state[i] += (target - state[i]) * k;
-                if (target - state[i]).abs() < 0.5 {
-                    state[i] = target;
-                } else {
-                    settled = false;
-                    out[i] = state[i].round() as u8;
-                }
-            }
-        }
-        settled
-    }
-
-    pub fn reset(&mut self) {
-        self.state.clear();
+        screen: None,
     }
 }
 
@@ -563,6 +545,30 @@ mod tests {
             "LED 0 samples the left half via its placement"
         );
         assert_eq!(out[1], [200, 101, 0], "LED 1 uses its explicit region");
+        // The engine averages the same areas itself and hands in the colours.
+        let mut areas = Vec::new();
+        scene.screen_areas(&dev, &mut areas);
+        assert_eq!(areas[1], [0.5, 0.5, 1.0, 1.0]);
+        let lights: Vec<Rgb> = areas.iter().map(|a| average(&grid, *a)).collect();
+        assert_eq!(lights, out);
+        let frame = Frame {
+            lights: &[[1, 2, 3], [4, 5, 6]],
+            ..frame
+        };
+        scene.render(&dev, &scene.program(), &frame, &mut out);
+        assert_eq!(out, frame.lights);
+        // On-top layers also play on lights with their own area.
+        scene.overlays.push(effect::Layer {
+            source: effect::Source::Solid {
+                color: effect::Paint::Rgb([0, 0, 90]),
+            },
+            blend: effect::Blend::Add,
+            opacity: 1.0,
+            drive: None,
+            kinds: Vec::new(),
+        });
+        scene.render(&dev, &scene.program(), &frame, &mut out);
+        assert_eq!(out, [[1, 2, 93], [4, 5, 96]]);
     }
 
     #[test]
@@ -1010,27 +1016,6 @@ mod tests {
             ..Scene::default()
         };
         assert!(scene.validate().is_err());
-    }
-
-    #[test]
-    fn smoother_converges_and_resets_on_resize() {
-        let mut smoother = Smoother::default();
-        let mut frame = vec![[0u8; 3]];
-        assert!(smoother.apply(&mut frame, 16.0, 100), "first frame lands");
-        let mut frame = vec![[255u8; 3]];
-        assert!(!smoother.apply(&mut frame, 16.0, 100), "still moving");
-        assert!(frame[0][0] > 20 && frame[0][0] < 60);
-        let steps = (0..100)
-            .position(|_| {
-                frame[0] = [255; 3];
-                smoother.apply(&mut frame, 16.0, 100)
-            })
-            .expect("settles");
-        assert!(steps > 10, "{steps}");
-        assert_eq!(frame[0], [255; 3], "settled means exactly there");
-        let mut two = vec![[1u8; 3]; 2];
-        smoother.apply(&mut two, 16.0, 100);
-        assert_eq!(two, vec![[1; 3]; 2]);
     }
 
     #[test]

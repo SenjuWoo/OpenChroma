@@ -16,10 +16,11 @@ pub mod ipc;
 pub mod keys;
 pub mod profiles;
 pub mod scene;
+pub mod screen;
 pub mod storage;
 
 pub use effect::{Audio, EffectDef, Frame, KeyEvent, Led, Needs, Program};
-pub use scene::{Programs, Smoother, average, clock_secs, map_point};
+pub use scene::{Programs, average, clock_secs, map_point};
 pub use storage::{LoadError, home, load, now_ms, save, set_home, with_settings_lock};
 
 pub type Rgb = [u8; 3];
@@ -506,6 +507,9 @@ pub struct Scene {
     pub speed: f32,
     /// Screen effect temporal smoothing time constant.
     pub smoothing_ms: u32,
+    /// Screen effect: fade over low frame rates and flicker ([`screen::Motion::guard`]).
+    #[serde(skip_serializing_if = "is_true")]
+    pub flicker_guard: bool,
     /// Display index for the Screen effect.
     pub display: usize,
     /// Keyed `"<device key>/<part key>"`.
@@ -768,6 +772,7 @@ impl Override {
             out.speed = look.speed;
             out.brightness = look.brightness;
             out.smoothing_ms = look.smoothing_ms;
+            out.flicker_guard = look.flicker_guard;
             out.display = look.display;
             out.custom = look.custom.clone();
             out.custom_name = look.custom_name.clone();

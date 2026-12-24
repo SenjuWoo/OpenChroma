@@ -122,6 +122,8 @@ pub struct Studio {
     pub grid: Vec<Rgb>,
     pub preview_grid: Vec<Rgb>,
     grid_tick: Option<Instant>,
+    /// Fades the preview between the engine's ten pictures a second.
+    follower: chroma_core::screen::Follower,
     pub autostart: Option<bool>,
     /// (this copy is the installed one, installed version), read once.
     pub install_info: Option<(bool, Option<String>)>,
@@ -277,6 +279,7 @@ impl Studio {
             grid: Vec::new(),
             preview_grid,
             grid_tick: None,
+            follower: Default::default(),
             autostart: None,
             install_info: None,
             autostart_job: None,
@@ -816,15 +819,19 @@ impl Studio {
         let Some(engine) = self.engine.as_mut() else {
             return;
         };
+        let motion = chroma_core::screen::Motion {
+            smoothing_ms: self.cfg.scene.smoothing_ms,
+            guard: self.cfg.scene.flicker_guard,
+        };
         let inventory = engine.poll();
         let alive = engine.alive();
         if engine.status != self.status {
             self.status = engine.status.clone();
-            self.grid.clear();
-            if let Some(s) = &self.status {
-                self.grid.extend_from_slice(&s.grid);
-            }
+            let cells = self.status.as_ref().map_or(&[][..], |s| &s.grid);
+            let cells = cells.iter().map(|c| c.map(f32::from));
+            self.follower.feed(now, motion, cells);
         }
+        self.follower.look(now, 0.0, motion, &mut self.grid);
         if alive && !self.engine_alive {
             // The engine (re)appeared: make sure it renders the current scene, with a
             // revision above anything it loaded from disk.

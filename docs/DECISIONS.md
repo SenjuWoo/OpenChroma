@@ -951,3 +951,46 @@ Decision:
    (`SystemExecutionState` has `ES_DISPLAY_REQUIRED`), the same signal Windows uses.
 9. `windows`/`windows-sys` stay at 0.62/0.61: 0.101 no longer clears `VARIANT` and `PROPVARIANT`
    on drop and fixes nothing used here.
+
+## ADR-031 Screen colours are filtered per light, on every picture, with a flicker guard
+
+Status: accepted (0.7.0). Replaces the per-write smoothing of the finished frame.
+
+Context: Screen sync blended each frame once per device write. With a short smoothing time the
+lights copied every step of a low-fps window. Slow devices made it worse: a G560 takes about 14
+colours a second, so it showed a random pick of the pictures in between, and content near its
+own rate turned into slow, full-size swings that no filter behind the sampling can see.
+
+Decision:
+1. **Pictures, not the latest picture.** The engine keeps the last 8 grids with their arrival
+   times (`core::screen::Pictures`) as running sums, so the average of any area costs four
+   lookups. Every worker feeds all new ones to its own `Follower`.
+2. **An exact filter.** Between two pictures a light's target is constant, so both filter stages
+   have a closed form. Results do not depend on how often a device looks.
+3. **User smoothing is a floor.** The first stage uses at least `smoothing_ms`, always.
+4. **The guard** (`Scene::flicker_guard`, default on, stored only when off) adds up to 250 ms per
+   stage while one of two things is seen on that light:
+   - back and forth: visible steps (over 1.5 levels + 3 %) that turn back on the step before,
+     summed with a memory of 500 ms and judged against brightness. The first turn does not
+     count, nor does one more than 700 ms after the step before, so opening a window and
+     closing it stays quick. Fluent motion turns in steps too small to be visible and adds
+     nothing up to about 2 Hz. Faster swells across most of the range count more and more as
+     flashing: the deepest lose a third of their depth at 3 Hz, about half at 4 Hz and
+     nearly all of it at 5 Hz;
+   - low fps: a visible step after a pause of 34 to 700 ms in which the colour stood still, for
+     the second time in a row, is bridged by a fade that fits the gap. It fades out itself
+     once 700 ms pass without such a step. Steps that arrive in pairs are not recognised.
+   The first draft compared path length with net change. It also caught fluent swells and two
+   window switches in a row (0.6 s instead of 0.02 s to arrive), found in review.
+5. **Look ahead by half a write interval**, because a device holds a colour until its next write.
+6. Filtering happens on screen colours before the layers are composed, so on-top layers are not
+   blurred. The studio uses the same filter for its preview grid.
+7. **Blocks.** ASUS board channels and G560 zones are independent on the wire, so only changed
+   ones are sent (`devices::io::Blocks`), each again within 3 s to repair foreign writes and all
+   of them after `init`. ASUS keyboard packets count down the keys left in a frame; skipping
+   some is untested, so keyboards still get whole frames.
+
+Why not a longer default smoothing: it would slow down everything to fix choppy content only.
+
+Consequence: a real 5 Hz strobe on screen shows as its average colour while the guard is on.
+Engine CPU is unchanged within measurement noise.
