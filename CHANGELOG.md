@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.1 - 2026-12-24
+
+### Fixed
+- **HDR highlights no longer make the lights flicker.** On an HDR desktop a few very bright pixels could light up a whole screen area, so sparkles, reflections and dynamic HDR made every light jump. Each pixel now counts by its size on the screen, never by more than full brightness.
+- **HDR colours match the screen.** OpenChroma assumed a fixed white level; it now uses the "SDR content brightness" you set in Windows. Lights on an HDR desktop get darker and more accurate, because bright spots no longer outshine their surroundings.
+- **Fast colour changes no longer flash.** With the Flicker guard on, a hard cut is now a quick fade of about 0.3 seconds. Ordinary movement stays as quick as your Smoothing setting makes it; only very fast pans trail a little.
+- **Quick pulsing is smoothed too.** The Flicker guard only noticed hard steps; now it also sees fluent pulsing, repeated flashes and fine shimmer. Slow swells keep their range. Big ones close to two a second can lose up to about a third when the frame rate is low or uneven.
+
 ## 0.7.0 - 2026-12-24
 
 ### Fixed

@@ -7,3 +7,5 @@
 *.zip binary
 *.ico binary
 *.exe binary
+*.cso binary
+*.hlsl text eol=lf

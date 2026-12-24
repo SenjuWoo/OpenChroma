@@ -2,13 +2,20 @@
 //!
 //! Per new desktop image the CPU work is: queue a copy plus `GenerateMips` on the GPU,
 //! release the frame, then map a staging texture of at most a few thousand pixels and
-//! average it into the 32 x 18 grid.
+//! average it into the 32 x 18 grid. An HDR desktop goes through [`tone::Tone`] instead of
+//! the copy, so every pixel is brought into the range of the lights before it is averaged
+//! (docs/DECISIONS.md ADR-032).
+
+#[cfg(test)]
+mod hdr_tests;
+mod tone;
 
 use super::helper::{Failure, Fault, FrameSource, Release};
 use chroma_core::Rgb;
 use std::time::{Duration, Instant};
+use tone::{Blocks, DEFAULT_WHITE, Tone, White};
 use windows::Win32::Foundation::{E_ACCESSDENIED, HMODULE};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN};
 use windows::Win32::Graphics::{Direct3D11::*, Dxgi::Common::*, Dxgi::*};
 use windows::core::{Error, Interface};
 
@@ -114,6 +121,7 @@ pub struct Dxgi {
 struct Duplication {
     duplication: IDXGIOutputDuplication,
     rotation: DXGI_MODE_ROTATION,
+    white: White,
 }
 
 struct Gpu {
@@ -121,6 +129,10 @@ struct Gpu {
     context: ID3D11DeviceContext,
     /// Adapter the device was created on, as (LowPart, HighPart).
     luid: (u32, i32),
+    /// Made when the first HDR desktop arrives.
+    tone: Option<Tone>,
+    /// The shader pass failed on this device: average linear light instead.
+    tone_failed: bool,
     textures: Option<Textures>,
 }
 
@@ -166,6 +178,7 @@ impl FrameSource for Dxgi {
         self.duplication = Some(Duplication {
             duplication,
             rotation,
+            white: White::new(output.desc.DeviceName),
         });
         Ok(())
     }
@@ -196,7 +209,10 @@ impl FrameSource for Dxgi {
             drop(resource);
             Ok(false)
         } else {
-            gpu.queue(resource, duplication.rotation).map(|()| true)
+            let white = &mut duplication.white;
+            texture_of(resource)
+                .and_then(|source| gpu.queue(&source, duplication.rotation, || white.level()))
+                .map(|()| true)
         };
         // The copy is queued (and flushed); hand the image back to DWM right away.
         let released = unsafe { duplication.duplication.ReleaseFrame() }
@@ -249,14 +265,29 @@ fn duplicate(
         .map_err(|error| classify("Opening desktop duplication", &error))
 }
 
+fn texture_of(frame: Option<IDXGIResource>) -> Result<ID3D11Texture2D, Failure> {
+    frame
+        .ok_or_else(|| Failure::new(Fault::Other, "DXGI returned no desktop texture"))?
+        .cast()
+        .map_err(|error| classify("Reading the desktop texture", &error))
+}
+
 impl Gpu {
     fn new(adapter: &IDXGIAdapter1, luid: (u32, i32)) -> Result<Self, Failure> {
+        Self::create(Some(adapter), D3D_DRIVER_TYPE_UNKNOWN, luid)
+    }
+
+    fn create(
+        adapter: Option<&IDXGIAdapter>,
+        driver: D3D_DRIVER_TYPE,
+        luid: (u32, i32),
+    ) -> Result<Self, Failure> {
         let mut device = None;
         let mut context = None;
         unsafe {
             D3D11CreateDevice(
                 adapter,
-                D3D_DRIVER_TYPE_UNKNOWN,
+                driver,
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 None,
@@ -275,37 +306,58 @@ impl Gpu {
             device,
             context,
             luid,
+            tone: None,
+            tone_failed: false,
             textures: None,
         })
     }
 
-    /// Queues desktop copy, mip generation and staging copy, then flushes.
+    /// Queues desktop copy (or tone mapping), mip generation and staging copy, then
+    /// flushes. `white` gives the SDR white level and is only asked for an HDR desktop.
     fn queue(
         &mut self,
-        frame: Option<IDXGIResource>,
+        source: &ID3D11Texture2D,
         rotation: DXGI_MODE_ROTATION,
+        white: impl FnOnce() -> f32,
     ) -> Result<(), Failure> {
-        let source: ID3D11Texture2D = frame
-            .ok_or_else(|| Failure::new(Fault::Other, "DXGI returned no desktop texture"))?
-            .cast()
-            .map_err(|error| classify("Reading the desktop texture", &error))?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { source.GetDesc(&mut desc) };
         if self.textures.as_ref().is_none_or(|textures| {
-            (textures.width, textures.height, textures.format)
-                != (desc.Width, desc.Height, desc.Format)
+            (
+                textures.width,
+                textures.height,
+                textures.format,
+                textures.bind,
+            ) != (desc.Width, desc.Height, desc.Format, desc.BindFlags)
         }) {
             // Old textures go first so a format switch (HDR toggle) never holds both sets.
             self.textures = None;
-            self.textures = Some(Textures::new(&self.device, desc, rotation)?);
+            let hdr = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+            if hdr && self.tone.is_none() && !self.tone_failed {
+                self.tone = Tone::new(&self.device);
+                self.tone_failed = self.tone.is_none();
+            }
+            let tone = self.tone.is_some();
+            let textures = Textures::new(&self.device, desc, rotation, tone);
+            self.textures = Some(textures.map_err(|failure| self.without_tone(failure))?);
         }
-        let Some(textures) = self.textures.as_ref() else {
+        let Some(textures) = self.textures.as_mut() else {
             return Err(Failure::new(Fault::Other, "Missing capture textures"));
         };
+        if let Encoding::ScRgb(level) = &mut textures.encoding {
+            *level = white();
+        } else if let (Some(blocks), Some(tone)) = (&textures.blocks, &self.tone) {
+            let drawn = tone.draw(&self.device, &self.context, source, blocks, white());
+            if let Err(failure) = drawn {
+                return Err(self.without_tone(failure));
+            }
+        }
         unsafe {
             if let Some((mips, view)) = &textures.mips {
-                self.context
-                    .CopySubresourceRegion(mips, 0, 0, 0, 0, &source, 0, None);
+                if textures.blocks.is_none() {
+                    self.context
+                        .CopySubresourceRegion(mips, 0, 0, 0, 0, source, 0, None);
+                }
                 self.context.GenerateMips(view);
                 self.context.CopySubresourceRegion(
                     &textures.staging,
@@ -319,13 +371,24 @@ impl Gpu {
                 );
             } else {
                 self.context
-                    .CopySubresourceRegion(&textures.staging, 0, 0, 0, 0, &source, 0, None);
+                    .CopySubresourceRegion(&textures.staging, 0, 0, 0, 0, source, 0, None);
             }
             // A DO_NOT_WAIT Map has no implicit flush; submit the work now.
             self.context.Flush();
             self.device.GetDeviceRemovedReason()
         }
         .map_err(|error| classify("Submitting capture downscale", &error))
+    }
+
+    /// After a failure that is about the shader pass and not the device, the next attempt
+    /// goes without it.
+    fn without_tone(&mut self, failure: Failure) -> Failure {
+        if self.tone.is_some() && matches!(failure.fault, Fault::Other | Fault::Unsupported) {
+            self.tone = None;
+            self.tone_failed = true;
+            self.textures = None;
+        }
+        failure
     }
 
     /// Waits (polling, bounded) for the staging copy and averages it into `cells`.
@@ -381,11 +444,16 @@ struct Textures {
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
+    /// How the driver hands the desktop image out (`D3D11_BIND_FLAG`).
+    bind: u32,
     encoding: Encoding,
     sample_width: u32,
     sample_height: u32,
+    /// Level of `mips` that is read back.
     level: u32,
     mips: Option<(ID3D11Texture2D, ID3D11ShaderResourceView)>,
+    /// Set when [`Tone`] draws level 0 of `mips` instead of a copy of the desktop.
+    blocks: Option<Blocks>,
     staging: ID3D11Texture2D,
 }
 
@@ -394,11 +462,13 @@ impl Textures {
         device: &ID3D11Device,
         source: D3D11_TEXTURE2D_DESC,
         rotation: DXGI_MODE_ROTATION,
+        tone: bool,
     ) -> Result<Self, Failure> {
         let encoding = match source.Format {
             DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8X8_UNORM => Encoding::Bgra,
             DXGI_FORMAT_R8G8B8A8_UNORM => Encoding::Rgba,
-            DXGI_FORMAT_R16G16B16A16_FLOAT => Encoding::ScRgb,
+            DXGI_FORMAT_R16G16B16A16_FLOAT if tone => Encoding::Mapped,
+            DXGI_FORMAT_R16G16B16A16_FLOAT => Encoding::ScRgb(DEFAULT_WHITE),
             format => {
                 return Err(Failure::new(
                     Fault::Unsupported,
@@ -416,8 +486,14 @@ impl Textures {
         let level = mip_level(width, height, rotation);
         let sample_width = width >> level;
         let sample_height = height >> level;
-        let mips = if level > 0 {
+        let mapped = matches!(encoding, Encoding::Mapped);
+        // The shader does the first levels itself.
+        let drawn = if mapped { level.min(tone::LEVELS) } else { 0 };
+        let level = level - drawn;
+        let mips = if level > 0 || mapped {
             let desc = D3D11_TEXTURE2D_DESC {
+                Width: width >> drawn,
+                Height: height >> drawn,
                 MipLevels: level + 1,
                 BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
                 MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32,
@@ -435,6 +511,10 @@ impl Textures {
         } else {
             None
         };
+        let blocks = match &mips {
+            Some((texture, _)) if mapped => Some(Blocks::new(device, texture, &source, drawn)?),
+            _ => None,
+        };
         let staging_desc = D3D11_TEXTURE2D_DESC {
             Width: sample_width,
             Height: sample_height,
@@ -450,11 +530,13 @@ impl Textures {
             width,
             height,
             format: source.Format,
+            bind: source.BindFlags,
             encoding,
             sample_width,
             sample_height,
             level,
             mips,
+            blocks,
             staging,
         })
     }
@@ -490,14 +572,17 @@ fn mip_level(width: u32, height: u32, rotation: DXGI_MODE_ROTATION) -> u32 {
 enum Encoding {
     Bgra,
     Rgba,
-    ScRgb,
+    /// sRGB from [`Tone`], 0 to 1 in FP16.
+    Mapped,
+    /// Linear light and the SDR white level; only when the shader cannot run.
+    ScRgb(f32),
 }
 
 impl Encoding {
     fn bytes_per_pixel(self) -> usize {
         match self {
             Self::Bgra | Self::Rgba => 4,
-            Self::ScRgb => 8,
+            Self::Mapped | Self::ScRgb(_) => 8,
         }
     }
 
@@ -505,7 +590,7 @@ impl Encoding {
         match self {
             Self::Bgra => [data[2], data[1], data[0]].map(f32::from),
             Self::Rgba => [data[0], data[1], data[2]].map(f32::from),
-            Self::ScRgb => [0, 2, 4].map(|index| {
+            Self::Mapped | Self::ScRgb(_) => [0, 2, 4].map(|index| {
                 let value = half_to_float(u16::from_le_bytes([data[index], data[index + 1]]));
                 if value.is_finite() { value } else { 0.0 }
             }),
@@ -515,10 +600,11 @@ impl Encoding {
     fn encode(self, rgb: [f32; 3]) -> [u8; 3] {
         match self {
             Self::Bgra | Self::Rgba => rgb.map(|component| component.round() as u8),
-            Self::ScRgb => {
-                // Use 160 nit diffuse white. Scale the whole color when a highlight
-                // exceeds that level to preserve its RGB channel ratios.
-                let peak = rgb.into_iter().fold(2.0, f32::max);
+            Self::Mapped => rgb.map(|component| (component * 255.0).round() as u8),
+            Self::ScRgb(white) => {
+                // Scale the whole color when it exceeds SDR white to preserve its RGB
+                // channel ratios.
+                let peak = rgb.into_iter().fold(white, f32::max);
                 rgb.map(|component| {
                     let linear = (component / peak).clamp(0.0, 1.0);
                     let srgb = if linear <= 0.0031308 {
@@ -655,7 +741,14 @@ mod tests {
         assert_eq!(half_to_float(0x0001), 2.0f32.powi(-24));
         assert_eq!(half_to_float(0xbc00), -1.0);
         let data = [0x00, 0x44, 0x00, 0x40, 0x00, 0x3c, 0x00, 0x3c];
-        let grid = area_grid(&data, 8, 1, 1, DXGI_MODE_ROTATION_IDENTITY, Encoding::ScRgb);
+        let grid = area_grid(
+            &data,
+            8,
+            1,
+            1,
+            DXGI_MODE_ROTATION_IDENTITY,
+            Encoding::ScRgb(2.0),
+        );
         assert!(grid.into_iter().all(|pixel| pixel == [255, 188, 137]));
     }
 

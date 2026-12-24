@@ -142,7 +142,7 @@ impl Studio {
                 let mut guard = self.cfg.scene.flicker_guard;
                 if widgets::row(ui, "Flicker guard", |ui| widgets::toggle(ui, &mut guard))
                     .on_hover_text(
-                        "Fades over low-fps windows, flashing and flicker. Fluent pictures stay as quick as Smoothing sets them.",
+                        "Fades over hard cuts, flashing, quick pulsing and low-fps windows. Ordinary movement stays as quick as Smoothing sets it.",
                     )
                     .changed()
                 {

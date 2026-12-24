@@ -507,7 +507,7 @@ pub struct Scene {
     pub speed: f32,
     /// Screen effect temporal smoothing time constant.
     pub smoothing_ms: u32,
-    /// Screen effect: fade over low frame rates and flicker ([`screen::Motion::guard`]).
+    /// Screen effect: fade over cuts, low frame rates and flicker ([`screen::Motion::guard`]).
     #[serde(skip_serializing_if = "is_true")]
     pub flicker_guard: bool,
     /// Display index for the Screen effect.

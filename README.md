@@ -22,7 +22,7 @@ OpenChroma runs every light on your desk from one place: Razer, ASUS ROG / Aura,
 | Synapse, Armoury Crate, G HUB and SignalRGB all running at once, each with its own services, updater and tray icon, and all fighting over the same lights | **One app for every brand.** The conflict finder shows which vendor apps are grabbing your devices and closes them with one click. |
 | Armoury Crate is slow, buggy and heavy | **A 13 MB engine at about 0.1 % CPU.** Every device has its own thread, so one stuck device can't freeze the rest. |
 | SignalRGB puts the good effects behind a subscription | **Every feature is free.** That covers the layered effect editor, gradients, per-device effects, screen and music sync, and the community library. |
-| Speakers and fans flicker with low-fps windows | **Flicker guard** notices choppy pictures and flashing for each light and fades over them. Fluent pictures stay quick. |
+| Lights flicker with low-fps windows, flashes or HDR highlights | **Flicker guard** notices choppy pictures, flashing and pulsing for each light and fades over them. HDR highlights count by their size, not their nits. Moving pictures stay quick. |
 | Screen sampling locks up and only a reboot fixes it | **Screen and music capture run in their own small helpers.** If one hangs (driver reset, HDR or fullscreen switch), the engine replaces it within seconds. |
 | Effects stop at the edge of each device | **One desk canvas.** Lay your devices out the way they sit on your desk, and a wave or a key ripple flows across all of them. |
 | Accounts, telemetry, a cloud login just to change a colour | **No account, no telemetry, no update checks.** The engine contains no network code at all. |

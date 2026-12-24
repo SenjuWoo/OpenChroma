@@ -232,7 +232,7 @@ dependencies = [
 
 [[package]]
 name = "chroma-agent"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "chroma-core",
  "chroma-winres",
@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "chroma-core"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -251,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "chroma-engine"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "chroma-core",
  "chroma-winres",
@@ -263,7 +263,7 @@ dependencies = [
 
 [[package]]
 name = "chroma-setup"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "chroma-winres",
  "miniz_oxide 0.9.1",
@@ -272,7 +272,7 @@ dependencies = [
 
 [[package]]
 name = "chroma-studio"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "chroma-core",
  "chroma-winres",
@@ -286,7 +286,7 @@ dependencies = [
 
 [[package]]
 name = "chroma-winres"
-version = "0.7.0"
+version = "0.7.1"
 
 [[package]]
 name = "clipboard-win"

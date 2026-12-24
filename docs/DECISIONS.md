@@ -955,6 +955,7 @@ Decision:
 ## ADR-031 Screen colours are filtered per light, on every picture, with a flicker guard
 
 Status: accepted (0.7.0). Replaces the per-write smoothing of the finished frame.
+Item 4 is extended by ADR-032: cuts are eased and fluent pulses count as flicker.
 
 Context: Screen sync blended each frame once per device write. With a short smoothing time the
 lights copied every step of a low-fps window. Slow devices made it worse: a G560 takes about 14
@@ -994,3 +995,49 @@ Why not a longer default smoothing: it would slow down everything to fix choppy 
 
 Consequence: a real 5 Hz strobe on screen shows as its average colour while the guard is on.
 Engine CPU is unchanged within measurement noise.
+
+## ADR-032 HDR pixels are mapped before they are averaged; cuts are eased; pulses are flicker
+
+Status: accepted (0.7.1). Extends ADR-003 (HDR path) and ADR-031 item 4.
+
+Context: with 0.7.0 all lights still flickered on fast colour changes and on HDR content. Two
+causes:
+- The HDR desktop (FP16 scRGB) was averaged in linear light and mapped to sRGB afterwards. One
+  percent of a cell at 10 000 nits lifted a dark cell from 51 to over 150, so every sparkle and
+  every step of a dynamic tone mapper in a game became a flash. White was fixed at 160 nits,
+  while Windows lets the user set it.
+- The guard let single cuts through on purpose, and it judged steps between two pictures. A
+  fluent 5 Hz pulse turns in steps too small to see and passed at full depth.
+
+Decision:
+1. **Map, then average.** A pixel shader (`engine/src/capture/dxgi/tone.hlsl`) divides each pixel
+   by the SDR white level, scales anything brighter down to full brightness with its hue, encodes
+   sRGB and averages blocks of 8 x 8; mip levels do the rest. An HDR desktop now gives the same
+   colours as an SDR one, and a highlight counts by its area. SDR capture is unchanged.
+2. **White from Windows** (`DisplayConfigGetDeviceInfo`, SDR white level), read again every 3 s
+   while pictures arrive; 200 nits when Windows does not tell.
+3. The compiled shader is checked in, so the engine does not load the shader compiler. After
+   editing the source run `cargo test -p chroma-engine compile_tone_shader -- --ignored`. The
+   tests run the real path on the software renderer. A device that cannot run it falls back to
+   averaging linear light with the right white.
+4. **Cuts are eased.** A cut is a step between two pictures that the speed of the light's
+   colour just before does not explain, judged against brightness. It adds up to 130 ms per
+   stage, which ends by itself within a second: 90 % of a hard cut is there after about 0.3 s.
+   Pans and swells have large but expected steps and stay as they are. A first draft also eased
+   lights that were far behind their target; easing makes them lag, so it kept itself alive and
+   flattened a swell for as long as it lasted (found in review).
+5. **Pulses by their swing.** Each channel is followed from turning point to turning point. A
+   swing of under 0.25 s that follows another recent one adds a fade that grows with its size.
+   At an even 60 pictures a second swells up to 2 Hz keep their range. With fewer or uneven
+   pictures big swells near 2 Hz lose up to about a third (24 fps, 220 levels deep: 139 left),
+   and a 200-level pan in a quarter of a second trails by about 0.1 s; accepted, because calm
+   lights matter more here. From about 4 Hz it is flicker. One flash alone does not count.
+6. A failure of the shader pass that is not a lost device turns it off until the capture device
+   is made anew, so capture carries on with averaged linear light.
+
+Why not a higher default for Smoothing: it would delay fluent changes as well, and
+users who set it low want moving pictures to be quick.
+
+`cargo test -p chroma-engine record_desktop -- --ignored` records the real desktop with the old
+and the new mapping side by side. The test process must be per-monitor DPI aware (it sets that
+itself), otherwise Windows only hands out the 8-bit picture.

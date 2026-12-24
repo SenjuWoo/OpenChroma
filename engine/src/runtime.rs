@@ -1370,7 +1370,8 @@ mod screen_tests {
         let (shown, written) = play(true, Duration::from_millis(1200), &[40, 200]);
         let there = written.iter().find(|w| w.1 >= 195).unwrap().0;
         let took = there - shown[1];
-        assert!(took < Duration::from_millis(400), "{took:?}: {written:?}");
+        // The fade of a cut takes about 0.3 s; the rest is room for a busy machine.
+        assert!(took < Duration::from_millis(600), "{took:?}: {written:?}");
         // At rest only the keep-alive writes.
         let still = written.iter().filter(|w| w.0 > there).count();
         assert!(still <= 3, "{written:?}");

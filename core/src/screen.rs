@@ -137,6 +137,79 @@ const MEMORY: f32 = 0.5;
 const SINGLE: f32 = 0.7;
 /// The gap between changes at 30 fps and above needs no gliding.
 const FLUENT: f32 = 0.034;
+/// Longest time constant for one big change (each stage): a hard cut takes 0.3 to 0.5 s.
+const EASE: f32 = 0.13;
+/// How long that lasts, so the end of the fade is as soft as its start.
+const LINGER: f32 = 0.25;
+/// Pictures further apart than this (below about 17 fps) do not count as one motion.
+const MOTION: f32 = 0.06;
+/// A swing that takes this long from one end to the other (2 Hz) is motion, one of less
+/// than [`PULSE`] is flicker; in between the guard comes in gradually.
+const SWELL: f32 = 0.25;
+const PULSE: f32 = 0.12;
+
+/// Follows one colour channel from turning point to turning point, so that it sees the
+/// whole swing of a pulse however many pictures it is spread over.
+#[derive(Clone, Copy, Debug, Default)]
+struct Swing {
+    /// The last turning point and the furthest value since.
+    from: f32,
+    tip: f32,
+    up: bool,
+    /// Seconds since either.
+    since_from: f32,
+    since_tip: f32,
+    /// Size of the swing before this one; 0 when that was a slow fade.
+    size: f32,
+}
+
+impl Swing {
+    fn still(value: f32) -> Self {
+        Self {
+            from: value,
+            tip: value,
+            since_from: SINGLE,
+            since_tip: SINGLE,
+            ..Self::default()
+        }
+    }
+
+    /// Takes in the next value. Returns the fade time that hides the swing that just
+    /// ended, if it was a quick one that followed another. `fine`: smaller turns are
+    /// ignored.
+    fn turn(&mut self, value: f32, fine: f32, bright: f32) -> f32 {
+        let beyond = if self.up {
+            value - self.tip
+        } else {
+            self.tip - value
+        };
+        if beyond > 0.0 {
+            (self.tip, self.since_tip) = (value, 0.0);
+        }
+        if beyond >= -fine {
+            return 0.0;
+        }
+        let took = self.since_from - self.since_tip;
+        let size = (self.tip - self.from).abs();
+        // One flash is no flicker, and one long ago says nothing about this one.
+        let before = if self.since_from < SINGLE {
+            self.size
+        } else {
+            0.0
+        };
+        *self = Self {
+            from: self.tip,
+            since_from: self.since_tip,
+            tip: value,
+            since_tip: 0.0,
+            up: !self.up,
+            size: if took < 2.0 * SWELL { size } else { 0.0 },
+        };
+        let s = size.min(before) / (4.0 + 0.1 * bright);
+        let quick = ((SWELL - took) / (SWELL - PULSE)).clamp(0.0, 1.0);
+        GUARD * quick * s * s / (1.0 + s * s)
+    }
+}
 
 /// One light on its way to the colour of its screen area.
 #[derive(Clone, Copy, Debug, Default)]
@@ -158,6 +231,14 @@ struct Light {
     unrest: f32,
     /// Fade time that bridges the gap between the steps of a low frame rate.
     glide: f32,
+    /// Fade time against quick pulses, fluent or not, and what it is judged by.
+    pulse: f32,
+    swings: [Swing; 3],
+    /// Fade time after a cut.
+    ease: f32,
+    /// Levels per second between the last two pictures, and seconds since the last one.
+    speed: [f32; 3],
+    since_aim: f32,
     out: Rgb,
 }
 
@@ -178,6 +259,8 @@ impl Light {
             anchor: target,
             since_step: SINGLE,
             gap: SINGLE,
+            swings: target.map(Swing::still),
+            since_aim: SINGLE,
             out: target.map(|v| v.round() as u8),
             ..Self::default()
         }
@@ -192,7 +275,10 @@ impl Light {
     fn guard(&self) -> f32 {
         // The eye judges change against brightness: the darker, the more it shows.
         let s = self.unrest / (4.0 + 0.15 * peak(self.shown).max(peak(self.target)));
-        let tau = self.glide.max(GUARD * s * s / (1.0 + s * s));
+        let tau = (GUARD * s * s / (1.0 + s * s))
+            .max(self.glide)
+            .max(self.pulse)
+            .max(self.ease);
         if tau < 0.001 { 0.0 } else { tau }
     }
 
@@ -228,6 +314,13 @@ impl Light {
         if self.since_step > SINGLE {
             self.glide *= (-dt / MEMORY).exp();
         }
+        for swing in &mut self.swings {
+            swing.since_from += dt;
+            swing.since_tip += dt;
+        }
+        self.since_aim += dt;
+        self.pulse *= (-dt / MEMORY).exp();
+        self.ease *= (-dt / LINGER).exp();
         if self.turns > 0.0 {
             let k = (-dt / MEMORY).exp();
             self.unrest *= k;
@@ -240,10 +333,25 @@ impl Light {
 
     fn aim(&mut self, target: [f32; 3]) {
         let last = std::mem::replace(&mut self.target, target);
+        let bright = peak(target).max(peak(last));
+        for (swing, value) in self.swings.iter_mut().zip(target) {
+            self.pulse = self
+                .pulse
+                .max(swing.turn(value, 1.0 + 0.015 * bright, bright));
+        }
         let step = minus(target, last);
         let size = peak(step);
+        // A cut is a step the motion so far does not explain, judged against brightness.
+        // It must not depend on how far the light lags behind: easing makes it lag, and
+        // the lag would keep the easing alive.
+        let since = std::mem::take(&mut self.since_aim);
+        let expected = if since < MOTION { since } else { 0.0 };
+        let surprise = peak(std::array::from_fn(|i| step[i] - self.speed[i] * expected));
+        self.speed = step.map(|v| v / since.max(0.004));
+        let cut = (surprise / (12.0 + 0.1 * bright)).powi(4);
+        self.ease = self.ease.max(EASE * cut / (1.0 + cut));
         // Smaller changes do not show as a step.
-        let visible = 1.5 + 0.03 * peak(target).max(peak(last));
+        let visible = 1.5 + 0.03 * bright;
         if size <= visible {
             return;
         }
@@ -521,14 +629,145 @@ mod tests {
             .zip(&b)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0, f32::max);
-        assert!(worst <= 1.0, "guard changed a fluent pan by {worst}");
+        assert!(worst <= 4.0, "guard changed a fluent pan by {worst}");
+    }
 
-        // One cut after a still picture lands with the next writes.
-        let cut = |n: u32| if n < 90 { 40.0 } else { 200.0 };
-        let shown = play(cut, 60.0, KEYS, 2.0, FAST);
-        let at = shown.iter().position(|v| *v > 45.0).unwrap();
-        assert!(shown[at + 3] > 190.0, "{:?}", &shown[at..at + 5]);
-        assert_eq!(shown.last(), Some(&200.0));
+    /// The longest a big change may take to be nearly there.
+    const SOON: f32 = 0.5;
+
+    #[test]
+    fn a_cut_is_a_quick_fade() {
+        for (from, to) in [(40.0, 200.0), (200.0, 40.0), (0.0, 255.0), (255.0, 0.0)] {
+            let cut = |n: u32| if n < 90 { from } else { to };
+            let shown = play(cut, 60.0, KEYS, 3.0, FAST);
+            let share = jump(&shown, KEYS, 0.0) / f32::abs(to - from);
+            let took = when(&shown, KEYS, 1.5, |v| {
+                (v - to).abs() <= 0.1 * f32::abs(to - from)
+            });
+            println!("cut {from} -> {to}: largest step {share:.2} of it, 90 % after {took:.2} s");
+            assert!(share <= 0.2, "{from} -> {to} still jumps by {share}");
+            assert!(took <= SOON, "{from} -> {to} took {took} s");
+            assert_eq!(shown.last(), Some(&to));
+        }
+        // Speakers have only a few writes for it.
+        let cut = |n: u32| if n < 90 { 80.0 } else { 150.0 };
+        let shown = play(cut, 60.0, SPEAKERS, 3.0, FAST);
+        println!(
+            "cut 80 -> 150 on speakers: jump {}",
+            jump(&shown, SPEAKERS, 0.0)
+        );
+        assert!(jump(&shown, SPEAKERS, 0.0) <= 28.0, "{shown:?}");
+        // An explosion: the change takes four pictures.
+        for every in [SPEAKERS, KEYS] {
+            let burst = |n: u32| 40.0 + 40.0 * n.saturating_sub(90).min(4) as f32;
+            let shown = play(burst, 60.0, every, 3.0, FAST);
+            println!("burst, write {every}: jump {}", jump(&shown, every, 0.0));
+            assert!(jump(&shown, every, 0.0) <= 160.0 * 0.4, "{shown:?}");
+        }
+        // A small change is there with the next writes.
+        let nudge = |n: u32| if n < 90 { 120.0 } else { 130.0 };
+        let shown = play(nudge, 60.0, KEYS, 2.0, FAST);
+        let took = when(&shown, KEYS, 1.5, |v| v >= 129.0);
+        assert!(took <= 0.1, "small change took {took} s");
+    }
+
+    /// Highest minus lowest value over the second half.
+    fn depth(shown: &[f32]) -> f32 {
+        let late = &shown[shown.len() / 2..];
+        late.iter().copied().fold(0.0, f32::max) - late.iter().copied().fold(255.0, f32::min)
+    }
+
+    #[test]
+    fn quick_pulses_become_a_steady_light() {
+        let wave = |hz: f32, n: u32| (n as f32 / 60.0 * hz * std::f32::consts::TAU).sin();
+        let plain = Motion {
+            guard: false,
+            ..FAST
+        };
+        for every in [SPEAKERS, KEYS] {
+            // Big fluent pulses, then the shimmer of HDR highlights: small and fast.
+            for (hz, size, most) in [
+                (4.0, 80.0, 0.15),
+                (5.0, 80.0, 0.12),
+                (6.0, 40.0, 0.12),
+                (8.0, 80.0, 0.1),
+                (12.0, 80.0, 0.1),
+                (8.0, 8.0, 0.35),
+                (12.0, 8.0, 0.3),
+                (20.0, 6.0, 0.4),
+            ] {
+                let pulse = |n: u32| 110.0 + size * wave(hz, n);
+                let on = depth(&play(pulse, 60.0, every, 6.0, FAST));
+                // Speakers sample some of these at one phase; compare with the content.
+                let off = depth(&play(pulse, 60.0, KEYS, 6.0, plain));
+                println!("pulse {hz} Hz +-{size}, write {every}: depth {off} -> {on}");
+                assert!(
+                    on <= (off * most).max(2.0),
+                    "{hz} Hz +-{size}: {off} -> {on}"
+                );
+            }
+            // A muzzle flash every 0.3 s.
+            let flash = |n: u32| 50.0 + 170.0 * (-((n % 18) as f32) / 4.0).exp();
+            let off = depth(&play(flash, 60.0, KEYS, 6.0, plain));
+            let on = depth(&play(flash, 60.0, every, 6.0, FAST));
+            println!("flashes, write {every}: depth {off} -> {on}");
+            assert!(on <= off * 0.25);
+        }
+    }
+
+    /// Easing must end by itself, whatever the content does after the cut.
+    #[test]
+    fn a_cut_before_a_swell_does_not_flatten_it() {
+        for (hz, size, mid) in [
+            (1.4, 100.0, 128.0),
+            (1.25, 110.0, 128.0),
+            (1.5, 90.0, 120.0),
+        ] {
+            let swell = |t: f32| mid + size * (t * hz * std::f32::consts::TAU).sin();
+            for every in [SPEAKERS, KEYS] {
+                let calm = depth(&play(|n| swell(n as f32 / 60.0), 60.0, every, 12.0, FAST));
+                for start in [0.0, 255.0] {
+                    let cut = |n: u32| match n as f32 / 60.0 {
+                        t if t < 2.99 => start,
+                        t => swell(t - 2.99),
+                    };
+                    let after = depth(&play(cut, 60.0, every, 12.0, FAST));
+                    assert!(
+                        after >= calm - 3.0,
+                        "{hz} Hz from {start}: {calm} -> {after}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_flash_after_a_slow_fade_is_no_flicker() {
+        let content = |n: u32| match n as f32 / 60.0 {
+            t if t < 1.0 => 200.0,
+            t if t < 7.0 => 200.0 - 25.0 * (t - 1.0),
+            t if (7.1..7.2).contains(&t) => 200.0,
+            _ => 50.0,
+        };
+        let shown = play(content, 60.0, KEYS, 10.0, FAST);
+        let took = when(&shown, KEYS, 7.2, |v| v <= 65.0);
+        assert!(took <= SOON, "dark again after {took} s");
+    }
+
+    #[test]
+    fn shimmer_on_top_of_a_pan_does_not_hold_it_back() {
+        let pan = |n: u32| {
+            let shimmer = if n.is_multiple_of(2) { 3.0 } else { -3.0 };
+            20.0 + ((n as f32 - 60.0).max(0.0) * 3.0).min(180.0) + shimmer
+        };
+        let shown = play(pan, 60.0, KEYS, 4.0, FAST);
+        let took = when(&shown, KEYS, 2.0, |v| v >= 185.0);
+        assert!(took <= 0.35, "the pan arrives {took} s late");
+        // The whole range in a quarter of a second, on its own.
+        let whip = |n: u32| 20.0 + ((n as f32 - 60.0).max(0.0) * 13.4).min(200.0);
+        let shown = play(whip, 60.0, KEYS, 4.0, FAST);
+        let took = when(&shown, KEYS, 1.25, |v| v >= 200.0);
+        assert!(took <= 0.1, "the fast pan arrives {took} s late");
     }
 
     /// First time (seconds) from `from` on at which `there` holds.
@@ -550,8 +789,12 @@ mod tests {
         for (fps, hz, depth, least) in [
             (60.0, 1.0, 60.0, 0.95),
             (60.0, 2.0, 60.0, 0.9),
+            (60.0, 2.0, 90.0, 0.9),
+            (60.0, 1.5, 110.0, 0.95),
+            (30.0, 2.0, 60.0, 0.9),
+            (30.0, 1.5, 80.0, 0.9),
+            (24.0, 1.5, 80.0, 0.8),
             (60.0, 1.0, 90.0, 0.95),
-            (60.0, 3.0, 40.0, 0.9),
             (30.0, 1.0, 60.0, 0.9),
             (24.0, 1.0, 60.0, 0.85),
             (10.0, 1.0, 60.0, 0.6),
@@ -559,12 +802,7 @@ mod tests {
             let swell =
                 |n: u32| 110.0 + depth * (n as f32 / fps * hz * std::f32::consts::TAU).sin();
             for every in [SPEAKERS, KEYS] {
-                let range = |motion| {
-                    let shown = play(swell, fps, every, 6.0, motion);
-                    let late = &shown[shown.len() / 2..];
-                    late.iter().copied().fold(0.0, f32::max)
-                        - late.iter().copied().fold(255.0, f32::min)
-                };
+                let range = |motion| self::depth(&play(swell, fps, every, 6.0, motion));
                 let (off, on) = (range(plain), range(FAST));
                 println!("swell {fps} fps, {hz} Hz, write {every}: depth {off} -> {on}");
                 assert!(on >= off * least);
@@ -575,7 +813,7 @@ mod tests {
     #[test]
     fn a_few_changes_close_together_stay_quick() {
         for every in [SPEAKERS, KEYS] {
-            let soon = 2.6 * every;
+            let soon = SOON + every;
             // Up in two cuts half a second apart; then to a window and back.
             for gap in [0.3, 0.45, 0.6, 0.9] {
                 let second = 1.0 + gap;
@@ -619,7 +857,7 @@ mod tests {
     fn what_happened_earlier_does_not_slow_the_next_change() {
         let sec = |n: u32| n as f32 / 60.0;
         for every in [SPEAKERS, KEYS] {
-            let soon = 2.6 * every;
+            let soon = SOON + every;
             // A window opens, closes 4 s later and opens again.
             for gap in [0.3, 0.5, 0.65, 1.0] {
                 let again = 5.0 + gap;
